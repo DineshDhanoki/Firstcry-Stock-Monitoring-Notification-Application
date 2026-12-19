@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "hotwheels-monitor"
+sys.path.insert(0, str(APP))
 
 
 class FakeCookies:
@@ -53,6 +54,9 @@ class FakeSoup:
         if self.text == "LINK" and name == "a" and href:
             return [FakeLink()]
         return []
+
+    def get_text(self, _separator=" ", strip=False):
+        return self.text.strip() if strip else self.text
 
 
 requests_stub = types.ModuleType("requests")
@@ -129,6 +133,7 @@ class CatalogSearchTests(unittest.TestCase):
         self.assertEqual(1, len(result.products))
         self.assertEqual("https://www.firstcry.com/hotwheels/real-product/123", result.products[0]["url"])
         self.assertFalse(result.products[0]["id"].startswith("sample"))
+        self.assertEqual("unknown", result.products[0]["stock_status"])
 
     def test_setup_failure_returns_unavailable_without_products(self):
         scraper = scraper_module.FirstCryScraper()
@@ -138,6 +143,35 @@ class CatalogSearchTests(unittest.TestCase):
 
         self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
         self.assertEqual([], result.products)
+
+
+class ProductDetailStockTests(unittest.TestCase):
+    def test_positive_product_page_uses_shared_in_stock_status(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(return_value=FakeResponse("<button>Add to cart</button>"))
+
+        details = scraper.get_product_details("https://www.firstcry.com/product/1")
+
+        self.assertEqual("in_stock", details["stock_status"])
+        self.assertEqual("in_stock_signal", details["stock_reason"])
+
+    def test_challenge_product_page_is_unknown(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(return_value=FakeResponse("<h1>Verify you are human</h1>"))
+
+        details = scraper.get_product_details("https://www.firstcry.com/product/1")
+
+        self.assertEqual("unknown", details["stock_status"])
+        self.assertEqual("blocked_or_error_page", details["stock_reason"])
+
+    def test_product_request_failure_is_unknown_not_out_of_stock(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(side_effect=RuntimeError("simulated timeout"))
+
+        details = scraper.get_product_details("https://www.firstcry.com/product/1")
+
+        self.assertEqual("unknown", details["stock_status"])
+        self.assertEqual("request_failed", details["stock_reason"])
 
 
 class FakeButton:

@@ -4,6 +4,7 @@ Test script to verify pincode functionality
 """
 
 from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
+from stock_status import stock_emoji, stock_label
 
 def test_pincode():
     scraper = FirstCryScraper()
@@ -17,7 +18,7 @@ def test_pincode():
     elif products:
         print(f"✅ Found {len(products)} products for pincode 401209:")
         for i, product in enumerate(products[:3], 1):  # Show first 3
-            stock_status = "✅ In Stock" if product['in_stock'] else "❌ Out of Stock"
+            stock_status = f"{stock_emoji(product.get('stock_status'))} {stock_label(product.get('stock_status'))}"
             print(f"{i}. {product['title']}")
             print(f"   Price: {product['price']}")
             print(f"   Status: {stock_status}")

@@ -1,6 +1,6 @@
 import requests, yaml, json, os, time, logging, sys, argparse
-from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from stock_status import StockStatus, classify_stock_html, coerce_stock_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -95,13 +95,19 @@ def fetch_html(url, pincode):
         return None
 
 def check_stock(html):
-    soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(" ", strip=True).lower()
-    if "out of stock" in text or "notify me" in text or "sold out" in text:
-        return False
-    if "add to cart" in text or "buy now" in text or "add to bag" in text:
-        return True
-    return False
+    """Return the shared tri-state classification for product HTML."""
+    return classify_stock_html(html)
+
+
+def previous_stock_status(entry):
+    """Read current state while preserving compatibility with legacy booleans."""
+    if not entry:
+        return None
+    if "stock_status" in entry:
+        return coerce_stock_status(entry["stock_status"])
+    if isinstance(entry.get("in_stock"), bool):
+        return StockStatus.IN_STOCK if entry["in_stock"] else StockStatus.OUT_OF_STOCK
+    return None
 
 # ---------- Monitor ----------
 def run_monitor(test_mode=False):
@@ -180,10 +186,20 @@ def run_monitor(test_mode=False):
         if not html:
             continue
 
-        in_stock = check_stock(html)
-        last_status = state.get(key, {}).get("in_stock", False)
+        classification = check_stock(html)
+        last_status = previous_stock_status(state.get(key))
 
-        if in_stock and not last_status:
+        if classification.status == StockStatus.UNKNOWN:
+            logging.warning(
+                "Stock status unknown for %s [%s]: %s; preserving last known state",
+                title,
+                pincode,
+                classification.reason,
+            )
+            time.sleep(cfg.get("delay_between_requests", 3))
+            continue
+
+        if classification.status == StockStatus.IN_STOCK and last_status != StockStatus.IN_STOCK:
             message = f"✅ {title} is AVAILABLE!\nPincode: {pincode}\n{url}"
             subject = f"[HotWheels Alert] {title} available"
             
@@ -197,7 +213,7 @@ def run_monitor(test_mode=False):
             
             logging.info("Notification sent for %s [%s]", title, pincode)
 
-        state[key] = {"in_stock": in_stock}
+        state[key] = {"stock_status": classification.status.value}
         time.sleep(cfg.get("delay_between_requests", 3))
 
     save_state(state)

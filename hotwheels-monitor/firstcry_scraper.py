@@ -10,6 +10,13 @@ import time
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
+from stock_status import (
+    StockStatus,
+    classify_stock_html,
+    classify_stock_text,
+    stock_emoji,
+    stock_label,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -108,7 +115,7 @@ class FirstCryScraper:
                                     'title': link.get_text(strip=True) or f"Hot Wheels Product {i+1}",
                                     'url': self.base_url + link.get('href', '') if not link.get('href', '').startswith('http') else link.get('href', ''),
                                     'price': "Price not available",
-                                    'in_stock': True,
+                                    'stock_status': StockStatus.UNKNOWN.value,
                                     'image_url': ''
                                 }
                                 products.append(product)
@@ -222,7 +229,7 @@ class FirstCryScraper:
                 if price_match:
                     price = price_match.group()
             
-            # Stock status - look for out of stock indicators
+            # Stock status — classify visible signals conservatively.
             stock_indicators = [
                 'span[class*="out_of_stock"]',
                 'div[class*="out_of_stock"]',
@@ -232,11 +239,12 @@ class FirstCryScraper:
                 'div[class*="unavailable"]'
             ]
             
-            in_stock = True
+            stock_text = container.get_text(" ", strip=True)
             for selector in stock_indicators:
                 if container.select_one(selector):
-                    in_stock = False
+                    stock_text += " out of stock"
                     break
+            classification = classify_stock_text(stock_text)
             
             # Image URL
             img_elem = container.find('img')
@@ -251,7 +259,7 @@ class FirstCryScraper:
                 'title': title,
                 'url': product_url,
                 'price': price,
-                'in_stock': in_stock,
+                'stock_status': classification.status.value,
                 'image_url': image_url
             }
             
@@ -267,21 +275,22 @@ class FirstCryScraper:
             response.raise_for_status()
             
             soup = BeautifulSoup(response.text, 'html.parser')
-            
-            # Check stock status more accurately
             page_text = soup.get_text(" ", strip=True).lower()
-            in_stock = not any(phrase in page_text for phrase in [
-                "out of stock", "notify me", "sold out", "currently unavailable"
-            ])
+            classification = classify_stock_html(response.text)
             
             return {
-                'in_stock': in_stock,
+                'stock_status': classification.status.value,
+                'stock_reason': classification.reason,
                 'page_text': page_text[:200] + "..." if len(page_text) > 200 else page_text
             }
             
         except Exception as e:
             logging.error(f"Error getting product details: {e}")
-            return {'in_stock': False, 'page_text': 'Error loading product'}
+            return {
+                'stock_status': StockStatus.UNKNOWN.value,
+                'stock_reason': 'request_failed',
+                'page_text': 'Error loading product',
+            }
 
 def main():
     """Test the scraper"""
@@ -296,7 +305,7 @@ def main():
     elif products:
         print(f"\n✅ Found {len(products)} products:")
         for i, product in enumerate(products[:10], 1):  # Show first 10
-            stock_status = "✅ In Stock" if product['in_stock'] else "❌ Out of Stock"
+            stock_status = f"{stock_emoji(product.get('stock_status'))} {stock_label(product.get('stock_status'))}"
             print(f"{i}. {product['title']}")
             print(f"   Price: {product['price']}")
             print(f"   Status: {stock_status}")
