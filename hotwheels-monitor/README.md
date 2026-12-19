@@ -87,6 +87,11 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
    # Edit .env with your Telegram bot token and chat ID
    ```
 
+   `.env` is intentionally ignored by Git. Keep credentials out of
+   `config.yaml`, issues, logs, and source files. From the repository root, run
+   `python scripts/check_secrets.py --staged` before committing. See
+   [`SECURITY.md`](../SECURITY.md) for credential-rotation instructions.
+
 3. **Test your setup:**
    ```bash
    python test_telegram.py    # Test basic notifications
@@ -152,7 +157,10 @@ The Action will update `config.yaml` automatically.
 
 ## 🔒 Notes
 - Keep repo **private** (your product list + emails are stored here).
-- Only commit `config.yaml` changes, **never** secrets.
+- Only commit non-secret `config.yaml` changes. Store credentials in `.env`
+  locally or in GitHub Actions secrets.
+- A real `.env` file must never be committed. If one is exposed, rotate every
+  included credential immediately; removing the commit alone is insufficient.
 - FirstCry may rate-limit scraping if abused. Default is every 15 minutes.
 
 ---

@@ -90,7 +90,12 @@ The Action will update `config.yaml` automatically.
 
 ## 🔒 Notes
 - Keep repo **private** (your product list + emails are stored here).
-- Only commit `config.yaml` changes, **never** secrets.
+- Keep credentials in `.env` locally or GitHub Actions secrets. Never put
+  credentials in `config.yaml`, issues, logs, or source files.
+- Real `.env` files are ignored by Git. Before committing, run
+  `python scripts/check_secrets.py --staged` as an additional safety check.
+- If a credential is ever committed, deleting the file is not enough: rotate
+  the credential immediately and follow [SECURITY.md](SECURITY.md).
 - FirstCry may rate-limit scraping if abused. Default is every 15 minutes.
 
 ---

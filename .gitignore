@@ -1,0 +1,45 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+!env.example
+**/.env
+**/.env.*
+!**/.env.example
+!**/env.example
+
+# Python-generated files and environments
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+.venv/
+venv/
+env/
+
+# Test, type-checker, and coverage caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Runtime state and logs
+state.json
+bot_state.json
+*.log
+logs/
+
+# Build and packaging output
+build/
+dist/
+*.egg-info/
+
+# Editor and operating-system artifacts
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
