@@ -11,6 +11,7 @@ from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from dotenv import load_dotenv
 from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
+from stock_status import stock_emoji, stock_label
 import yaml
 
 # Load environment variables
@@ -73,8 +74,8 @@ class HotWheelsBot:
         end_idx = start_idx + items_per_page
         
         for i, product in enumerate(products[start_idx:end_idx], start_idx):
-            stock_emoji = "✅" if product['in_stock'] else "❌"
-            button_text = f"{stock_emoji} {product['title'][:30]}..."
+            status_emoji = stock_emoji(product.get('stock_status'))
+            button_text = f"{status_emoji} {product['title'][:30]}..."
             keyboard.append([InlineKeyboardButton(button_text, callback_data=f"product_{i}")])
         
         # Pagination buttons
@@ -241,7 +242,10 @@ Choose an option below:
         
         text = f"🚗 **{product['title']}**\n\n"
         text += f"💰 **Price:** {product['price']}\n"
-        text += f"📦 **Stock:** {'✅ In Stock' if details['in_stock'] else '❌ Out of Stock'}\n"
+        text += (
+            f"📦 **Stock:** {stock_emoji(details.get('stock_status'))} "
+            f"{stock_label(details.get('stock_status'))}\n"
+        )
         text += f"📍 **Pincode:** {pincode}\n\n"
         text += f"🔗 **URL:** {product['url']}\n\n"
         
