@@ -6,11 +6,34 @@ Scrapes all HotWheels products from FirstCry website
 
 import requests
 from bs4 import BeautifulSoup
-import json
 import time
 import logging
+from dataclasses import dataclass, field
+from enum import Enum
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+
+class CatalogSearchStatus(str, Enum):
+    """Outcome of a FirstCry catalog search."""
+
+    SUCCESS = "success"
+    EMPTY = "empty"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class CatalogSearchResult:
+    """Products plus an explicit outcome; failures never masquerade as data."""
+
+    status: CatalogSearchStatus
+    products: list[dict] = field(default_factory=list)
+    error: str | None = None
+
+
+CATALOG_UNAVAILABLE_MESSAGE = (
+    "FirstCry's catalog is temporarily unavailable. Please try again shortly."
+)
 
 class FirstCryScraper:
     def __init__(self):
@@ -22,8 +45,9 @@ class FirstCryScraper:
         })
     
     def search_hotwheels(self, pincode="400001", max_pages=5):
-        """Search for HotWheels products on FirstCry"""
+        """Search FirstCry without substituting synthetic products on failure."""
         products = []
+        page_failed = False
         
         try:
             # Set pincode cookie
@@ -104,88 +128,29 @@ class FirstCryScraper:
                     
                 except Exception as e:
                     logging.warning(f"Error scraping page {page}: {e}")
+                    page_failed = True
                     continue
-            
-            # If no products found, create some sample products for testing
-            if not products:
-                logging.info("No products found, creating sample products for testing...")
-                products = self._create_sample_products()
-            
-            logging.info(f"Found {len(products)} HotWheels products")
-            return products
+
+            if products:
+                logging.info(f"Found {len(products)} HotWheels products")
+                return CatalogSearchResult(CatalogSearchStatus.SUCCESS, products)
+
+            if page_failed:
+                logging.error("Catalog search failed without a usable FirstCry response")
+                return CatalogSearchResult(
+                    CatalogSearchStatus.UNAVAILABLE,
+                    error=CATALOG_UNAVAILABLE_MESSAGE,
+                )
+
+            logging.info("FirstCry catalog search completed with no products")
+            return CatalogSearchResult(CatalogSearchStatus.EMPTY)
             
         except Exception as e:
             logging.error(f"Error searching HotWheels: {e}")
-            return self._create_sample_products()
-    
-    def _create_sample_products(self):
-        """Create sample products for testing when scraping fails"""
-        return [
-            {
-                'id': 'sample1',
-                'title': 'Hot Wheels 5 Diecast Free Wheel Toy Car Pack of 5',
-                'url': 'https://www.firstcry.com/hotwheels/5-diecast-free-wheel-toy-car-pack-of-5/123456',
-                'price': '₹803',
-                'in_stock': True,
-                'image_url': ''
-            },
-            {
-                'id': 'sample2',
-                'title': 'Hot Wheels Die Cast Free Wheel Vehicle Toys in 1:64 Scale Pack of 2',
-                'url': 'https://www.firstcry.com/hotwheels/die-cast-free-wheel-vehicle-toys-1-64-scale-pack-of-2/234567',
-                'price': '₹321',
-                'in_stock': True,
-                'image_url': ''
-            },
-            {
-                'id': 'sample3',
-                'title': 'Hot Wheels Loop & Launch Track Set With 1 Car',
-                'url': 'https://www.firstcry.com/hotwheels/loop-launch-track-set-with-1-car/345678',
-                'price': '₹2,680',
-                'in_stock': True,
-                'image_url': ''
-            },
-            {
-                'id': 'sample4',
-                'title': 'Hot Wheels Track Set with 3 Loops and 1 Hot Wheels Car',
-                'url': 'https://www.firstcry.com/hotwheels/track-set-with-3-loops-and-1-hot-wheels-car/456789',
-                'price': '₹1,199',
-                'in_stock': False,
-                'image_url': ''
-            },
-            {
-                'id': 'sample5',
-                'title': 'Hot Wheels Color Shifters Track and 1 Car',
-                'url': 'https://www.firstcry.com/hotwheels/color-shifters-track-and-1-car/567890',
-                'price': '₹899',
-                'in_stock': True,
-                'image_url': ''
-            },
-            {
-                'id': 'sample6',
-                'title': 'Hot Wheels Die Cast Free Wheel Mario Kart Toad Sneeker Toy Car',
-                'url': 'https://www.firstcry.com/hotwheels/mario-kart-toad-sneeker-toy-car/678901',
-                'price': '₹299',
-                'in_stock': True,
-                'image_url': ''
-            },
-            {
-                'id': 'sample7',
-                'title': 'Hot Wheels Die Cast Free Wheel Mario Kart Yoshi B Dasher Toy Car',
-                'url': 'https://www.firstcry.com/hotwheels/mario-kart-yoshi-b-dasher-toy-car/789012',
-                'price': '₹299',
-                'in_stock': True,
-                'image_url': ''
-            },
-            {
-                'id': 'sample8',
-                'title': 'Hot Wheels Die Cast Free Wheel Mario Kart Walguigi Badwagon Toy Car',
-                'url': 'https://www.firstcry.com/hotwheels/mario-kart-walguigi-badwagon-toy-car/890123',
-                'price': '₹299',
-                'in_stock': False,
-                'image_url': ''
-            }
-        ]
+            return CatalogSearchResult(
+                CatalogSearchStatus.UNAVAILABLE,
+                error=CATALOG_UNAVAILABLE_MESSAGE,
+            )
     
     def _extract_product_info(self, container):
         """Extract product information from a product container"""
@@ -323,9 +288,12 @@ def main():
     scraper = FirstCryScraper()
     
     print("🔍 Searching for HotWheels products on FirstCry...")
-    products = scraper.search_hotwheels(pincode="400001", max_pages=2)
+    result = scraper.search_hotwheels(pincode="400001", max_pages=2)
+    products = result.products
     
-    if products:
+    if result.status == CatalogSearchStatus.UNAVAILABLE:
+        print(f"❌ {result.error}")
+    elif products:
         print(f"\n✅ Found {len(products)} products:")
         for i, product in enumerate(products[:10], 1):  # Show first 10
             stock_status = "✅ In Stock" if product['in_stock'] else "❌ Out of Stock"

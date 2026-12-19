@@ -3,15 +3,18 @@
 Test script to verify pincode functionality
 """
 
-from firstcry_scraper import FirstCryScraper
+from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
 
 def test_pincode():
     scraper = FirstCryScraper()
     
     print("🔍 Testing pincode 401209...")
-    products = scraper.search_hotwheels(pincode="401209", max_pages=1)
+    result = scraper.search_hotwheels(pincode="401209", max_pages=1)
+    products = result.products
     
-    if products:
+    if result.status == CatalogSearchStatus.UNAVAILABLE:
+        print(f"❌ {result.error}")
+    elif products:
         print(f"✅ Found {len(products)} products for pincode 401209:")
         for i, product in enumerate(products[:3], 1):  # Show first 3
             stock_status = "✅ In Stock" if product['in_stock'] else "❌ Out of Stock"

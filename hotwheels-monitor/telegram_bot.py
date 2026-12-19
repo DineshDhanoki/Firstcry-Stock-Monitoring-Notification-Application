@@ -10,7 +10,7 @@ import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from dotenv import load_dotenv
-from firstcry_scraper import FirstCryScraper
+from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
 import yaml
 
 # Load environment variables
@@ -184,17 +184,34 @@ Choose an option below:
         if cache_key not in self.products_cache:
             await query.edit_message_text("🔍 **Searching for HotWheels products...**\n\nThis may take a moment...", parse_mode='Markdown')
             
-            products = self.scraper.search_hotwheels(pincode=pincode, max_pages=3)
-            self.products_cache[cache_key] = products
+            result = self.scraper.search_hotwheels(pincode=pincode, max_pages=3)
+            if result.status == CatalogSearchStatus.UNAVAILABLE:
+                await query.edit_message_text(
+                    "⚠️ **FirstCry is temporarily unavailable**\n\n"
+                    "I couldn't verify the live catalog, so no products were shown or added. "
+                    "Please try again shortly.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔄 Retry", callback_data=f"pincode_{pincode}")],
+                        [InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")],
+                    ]),
+                    parse_mode='Markdown'
+                )
+                return
+
+            products = result.products
+            if result.status == CatalogSearchStatus.SUCCESS:
+                self.products_cache[cache_key] = products
         else:
             products = self.products_cache[cache_key]
         
         if not products:
             await query.edit_message_text(
-                "❌ **No HotWheels products found!**\n\nTry a different pincode or check back later.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")
-                ]]),
+                "📭 **No HotWheels products found**\n\n"
+                "The catalog loaded successfully but did not contain matching products for this pincode.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🔄 Retry", callback_data=f"pincode_{pincode}")],
+                    [InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")],
+                ]),
                 parse_mode='Markdown'
             )
             return
