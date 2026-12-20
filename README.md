@@ -16,20 +16,16 @@ It runs automatically every 15 minutes using **GitHub Actions**, so it works eve
 
 ## 📂 Project Structure
 ```
-hotwheels-monitor/
-│
-├── monitor.py                # Main script (menu + monitor logic)
-├── requirements.txt           # Python dependencies
-├── config.yaml                # Product + pincode list (auto-created)
-├── state.json                 # Cache (do not edit manually)
-│
-├── scripts/
-│   └── issue_handler.py       # Handles GitHub Issues → config updates
-│
-└── .github/
-    └── workflows/
-        ├── monitor.yml        # Runs monitor every 15 mins
-        └── config-manager.yml # Sync config.yaml via Issues
+.
+├── .github/workflows/
+│   ├── monitor.yml            # Runs monitor every 15 minutes
+│   └── secret-scan.yml        # Tests and scans committed files
+├── hotwheels-monitor/
+│   ├── monitor.py             # Main script
+│   ├── requirements.txt       # Python dependencies
+│   └── config.yaml            # Canonical watchlist
+└── scripts/
+    └── issue_handler.py       # Canonical Issue command handler
 ```
 
 ---
@@ -90,21 +86,33 @@ providers and GitHub state are not one transaction.
 
 ---
 
-## 📝 Managing Products via GitHub Issues
-You don’t need your computer again!  
-To add/remove products:
+## 📝 GitHub Issue command contract
 
-1. Go to your repo **Issues**.
-2. Create a new Issue with one of these titles:
-   - `Add product`
-   - `Remove product`
-3. In the Issue body, include:
-   ```
-   URL: <product URL>
-   Pincode: <your pincode>
-   ```
+The canonical parser is `scripts/issue_handler.py` and it always updates
+`hotwheels-monitor/config.yaml`, regardless of its working directory. Use one
+of these exact formats:
 
-The Action will update `config.yaml` automatically.
+**Add product** — issue title: `Add product`
+
+```text
+Title: Hot Wheels product name
+URL: https://www.firstcry.com/...
+Pincode: 400001
+```
+
+**Remove product** — issue title: `Remove product`
+
+```text
+URL: https://www.firstcry.com/...
+Pincode: 400001
+```
+
+**List products** — issue title: `List products` with an empty body.
+
+Malformed commands receive a correction comment and remain open without
+changing configuration. The Issue-triggered workflow is intentionally not
+enabled until the authorization and URL-validation requirements in #10 are
+implemented; wiring this handler to untrusted public issues would be unsafe.
 
 ---
 
