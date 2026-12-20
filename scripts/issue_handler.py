@@ -1,67 +1,219 @@
-import os, yaml
+"""Canonical GitHub Issue command parser and watchlist handler."""
+
+import os
+import re
+from dataclasses import dataclass
+
+import yaml
 from github import Github
 
-CONFIG_FILE = "config.yaml"
 
-def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
-    return {"products": [], "delay_between_requests": 3}
+CONFIG_PATH = "hotwheels-monitor/config.yaml"
+COMMAND_TITLES = {
+    "add product": "add",
+    "remove product": "remove",
+    "list products": "list",
+}
+FIELD_PATTERN = re.compile(r"^\s*(title|url|pincode)\s*:\s*(.*?)\s*$", re.IGNORECASE)
 
-def save_config(cfg):
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, sort_keys=False)
+
+class CommandValidationError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class IssueCommand:
+    action: str
+    title: str | None = None
+    url: str | None = None
+    pincode: str | None = None
+
+
+def command_help():
+    return (
+        "Use one of these exact issue formats:\n\n"
+        "**Add product**\n"
+        "```text\nTitle: Hot Wheels product name\n"
+        "URL: https://www.firstcry.com/...\nPincode: 400001\n```\n\n"
+        "**Remove product**\n"
+        "```text\nURL: https://www.firstcry.com/...\nPincode: 400001\n```\n\n"
+        "**List products** with an empty body."
+    )
+
+
+def parse_fields(body):
+    fields = {}
+    malformed = []
+    for line_number, raw_line in enumerate((body or "").splitlines(), 1):
+        if not raw_line.strip():
+            continue
+        match = FIELD_PATTERN.match(raw_line)
+        if not match:
+            malformed.append(line_number)
+            continue
+        key, value = match.group(1).lower(), match.group(2).strip()
+        if key in fields:
+            raise CommandValidationError(f"Field `{key.title()}` appears more than once.")
+        fields[key] = value
+    if malformed:
+        lines = ", ".join(str(number) for number in malformed)
+        raise CommandValidationError(
+            f"Unrecognized body format on line(s) {lines}. Each non-empty line must be a named field."
+        )
+    return fields
+
+
+def parse_issue_command(issue_title, issue_body):
+    normalized_title = " ".join((issue_title or "").strip().lower().split())
+    action = COMMAND_TITLES.get(normalized_title)
+    if action is None:
+        raise CommandValidationError(
+            "Issue title must be exactly `Add product`, `Remove product`, or `List products`."
+        )
+
+    fields = parse_fields(issue_body)
+    required = {
+        "add": {"title", "url", "pincode"},
+        "remove": {"url", "pincode"},
+        "list": set(),
+    }[action]
+    missing = sorted(field for field in required if not fields.get(field))
+    if missing:
+        names = ", ".join(f"`{field.title()}`" for field in missing)
+        raise CommandValidationError(f"Missing required field(s): {names}.")
+
+    unexpected = sorted(set(fields) - required)
+    if unexpected:
+        names = ", ".join(f"`{field.title()}`" for field in unexpected)
+        raise CommandValidationError(f"Unexpected field(s) for this command: {names}.")
+
+    return IssueCommand(
+        action=action,
+        title=fields.get("title"),
+        url=fields.get("url"),
+        pincode=fields.get("pincode"),
+    )
+
+
+def load_repository_config(repo):
+    content = repo.get_contents(CONFIG_PATH)
+    try:
+        config = yaml.safe_load(content.decoded_content.decode("utf-8"))
+    except (UnicodeDecodeError, yaml.YAMLError) as error:
+        raise RuntimeError(f"Cannot parse `{CONFIG_PATH}` safely") from error
+    if not isinstance(config, dict) or not isinstance(config.get("products"), list):
+        raise RuntimeError(f"`{CONFIG_PATH}` must contain a `products` list")
+    return config, content.sha
+
+
+def serialize_config(config):
+    return yaml.safe_dump(config, sort_keys=False)
+
+
+def next_product_id(products):
+    """Preserve the current ID convention until stable IDs are addressed in #16."""
+    used = {product.get("id") for product in products}
+    candidate = len(products) + 1
+    while f"prod{candidate}" in used:
+        candidate += 1
+    return f"prod{candidate}"
+
+
+def handle_issue_event(repo, issue, issue_title, issue_body):
+    try:
+        command = parse_issue_command(issue_title, issue_body)
+    except CommandValidationError as error:
+        issue.create_comment(f"⚠️ I could not process this command: {error}\n\n{command_help()}")
+        return "invalid"
+
+    config, sha = load_repository_config(repo)
+    products = config["products"]
+
+    if command.action == "list":
+        if not products:
+            issue.create_comment("📭 The watchlist is empty.")
+        else:
+            rows = [
+                f"- **{product.get('title', 'Untitled')}** "
+                f"[{product.get('pincode', 'N/A')}] → {product.get('url', 'N/A')}"
+                for product in products
+            ]
+            issue.create_comment("📋 Current watchlist:\n" + "\n".join(rows))
+        issue.edit(state="closed")
+        return "listed"
+
+    if command.action == "add":
+        duplicate = any(
+            product.get("url") == command.url
+            and str(product.get("pincode")) == command.pincode
+            for product in products
+        )
+        if duplicate:
+            issue.create_comment(
+                "ℹ️ That URL and pincode are already present. No configuration was changed."
+            )
+            return "unchanged"
+        products.append(
+            {
+                "id": next_product_id(products),
+                "title": command.title,
+                "url": command.url,
+                "pincode": command.pincode,
+            }
+        )
+        commit_message = f"Add watchlist product via issue #{issue.number}"
+        success_message = f"✅ Added **{command.title}** for pincode `{command.pincode}`."
+    else:
+        original_count = len(products)
+        config["products"] = [
+            product
+            for product in products
+            if not (
+                product.get("url") == command.url
+                and str(product.get("pincode")) == command.pincode
+            )
+        ]
+        if len(config["products"]) == original_count:
+            issue.create_comment(
+                "ℹ️ No watchlist entry matched that URL and pincode. No configuration was changed."
+            )
+            return "unchanged"
+        commit_message = f"Remove watchlist product via issue #{issue.number}"
+        success_message = f"✅ Removed the matching product for pincode `{command.pincode}`."
+
+    repo.update_file(
+        CONFIG_PATH,
+        commit_message,
+        serialize_config(config),
+        sha,
+    )
+    issue.create_comment(success_message)
+    issue.edit(state="closed")
+    return "updated"
+
 
 def handle_issue():
-    body = os.environ["ISSUE_BODY"].strip()
-    repo_name = os.environ["GITHUB_REPOSITORY"]
-    issue_number = os.environ["ISSUE_NUMBER"]
-    token = os.environ["GITHUB_TOKEN"]
+    required_environment = (
+        "ISSUE_TITLE",
+        "ISSUE_BODY",
+        "GITHUB_REPOSITORY",
+        "ISSUE_NUMBER",
+        "GITHUB_TOKEN",
+    )
+    missing = [name for name in required_environment if name not in os.environ]
+    if missing:
+        raise RuntimeError(f"Missing required environment variable(s): {', '.join(missing)}")
 
-    g = Github(token)
-    repo = g.get_repo(repo_name)
-    issue = repo.get_issue(int(issue_number))
+    github = Github(os.environ["GITHUB_TOKEN"])
+    repo = github.get_repo(os.environ["GITHUB_REPOSITORY"])
+    issue = repo.get_issue(int(os.environ["ISSUE_NUMBER"]))
+    return handle_issue_event(
+        repo,
+        issue,
+        os.environ["ISSUE_TITLE"],
+        os.environ["ISSUE_BODY"],
+    )
 
-    cfg = load_config()
-    updated = False
-
-    if body.lower().startswith("/add"):
-        lines = body.splitlines()
-        title = next((l.split(":",1)[1].strip() for l in lines if l.lower().startswith("title:")), None)
-        url = next((l.split(":",1)[1].strip() for l in lines if l.lower().startswith("url:")), None)
-        pincode = next((l.split(":",1)[1].strip() for l in lines if l.lower().startswith("pincode:")), None)
-        if title and url and pincode:
-            pid = f"prod{len(cfg['products'])+1}"
-            cfg["products"].append({"id": pid, "title": title, "url": url, "pincode": pincode})
-            updated = True
-            issue.create_comment(f"✅ Added product: **{title}** [{pincode}]")
-            issue.edit(state="closed")
-
-    elif body.lower().startswith("/remove"):
-        lines = body.splitlines()
-        title = next((l.split(":",1)[1].strip() for l in lines if l.lower().startswith("title:")), None)
-        if title:
-            cfg["products"] = [p for p in cfg["products"] if p["title"].lower() != title.lower()]
-            updated = True
-            issue.create_comment(f"❌ Removed product: **{title}**")
-            issue.edit(state="closed")
-
-    elif body.lower().startswith("/list"):
-        if not cfg["products"]:
-            issue.create_comment("📭 No products in watchlist.")
-        else:
-            msg = "\n".join([f"- **{p['title']}** [{p['pincode']}] → {p['url']}" for p in cfg["products"]])
-            issue.create_comment("📋 Current Watchlist:\n" + msg)
-        issue.edit(state="closed")
-
-    if updated:
-        if os.path.exists(CONFIG_FILE):
-            sha = repo.get_contents(CONFIG_FILE).sha
-            repo.update_file(CONFIG_FILE, "Update config via issue", yaml.safe_dump(cfg, sort_keys=False), sha)
-        else:
-            repo.create_file(CONFIG_FILE, "Create config via issue", yaml.safe_dump(cfg, sort_keys=False))
-        save_config(cfg)
 
 if __name__ == "__main__":
     handle_issue()

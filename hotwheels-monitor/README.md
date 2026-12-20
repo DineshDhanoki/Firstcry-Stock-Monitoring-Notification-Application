@@ -33,16 +33,11 @@ hotwheels-monitor/
 ├── test_whatsapp.py           # Test WhatsApp notifications
 ├── test_bot.py                # Test bot functionality
 ├── stop_bot.py                # Stop running bot
-├── TESTING_GUIDE.md           # Comprehensive testing instructions
-│
-├── scripts/
-│   └── issue_handler.py       # Handles GitHub Issues → config updates
-│
-└── .github/
-    └── workflows/
-        ├── monitor.yml        # Runs monitor every 15 mins
-        └── config-manager.yml # Sync config.yaml via Issues
+└── TESTING_GUIDE.md           # Comprehensive testing instructions
 ```
+
+Repository-level workflows live in `../.github/workflows/`, and the single
+Issue command handler lives at `../scripts/issue_handler.py`.
 
 ---
 
@@ -142,21 +137,17 @@ transaction, so a hard termination in that narrow interval may cause a retry.
 
 ---
 
-## 📝 Managing Products via GitHub Issues
-You don’t need your computer again!  
-To add/remove products:
+## 📝 GitHub Issue commands
 
-1. Go to your repo **Issues**.
-2. Create a new Issue with one of these titles:
-   - `Add product`
-   - `Remove product`
-3. In the Issue body, include:
-   ```
-   URL: <product URL>
-   Pincode: <your pincode>
-   ```
+The only handler lives at repository-root `scripts/issue_handler.py`; there is
+no second application-local copy. Its strict command formats are documented in
+the [root README](../README.md#-github-issue-command-contract). Invalid input
+receives an actionable comment and cannot modify the watchlist.
 
-The Action will update `config.yaml` automatically.
+The Issue-triggered workflow remains disabled until #10 adds actor
+authorization and canonical FirstCry URL validation. Do not connect the
+write-capable handler to untrusted issue events before that security boundary
+is implemented.
 
 ---
 
