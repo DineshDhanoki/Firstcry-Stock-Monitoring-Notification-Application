@@ -1,7 +1,8 @@
-import requests, yaml, json, os, time, logging, sys, argparse
+import requests, yaml, os, time, logging, sys, argparse
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
+from state_store import create_state_store
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -9,6 +10,7 @@ CONFIG_FILE = "config.yaml"
 STATE_FILE = "state.json"
 RETRY_BASE_SECONDS = 60
 RETRY_MAX_SECONDS = 3600
+_state_store = None
 
 # ---------- Helpers ----------
 def load_yaml(path=CONFIG_FILE):
@@ -22,13 +24,17 @@ def save_yaml(cfg, path=CONFIG_FILE):
         yaml.safe_dump(cfg, f, sort_keys=False)
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        return json.load(open(STATE_FILE))
-    return {}
+    global _state_store
+    if _state_store is None:
+        _state_store = create_state_store(STATE_FILE)
+    return _state_store.load()
 
 def save_state(state):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+    global _state_store
+    if _state_store is None:
+        _state_store = create_state_store(STATE_FILE)
+        _state_store.load()
+    _state_store.save(state)
 
 # ---------- Notifications ----------
 def send_telegram(bot_token, chat_id, message):
