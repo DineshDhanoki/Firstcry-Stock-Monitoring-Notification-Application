@@ -1,96 +1,411 @@
-# 🔔 HotWheels Stock Monitor
+# 🚗 Hot Wheels FirstCry Stock Monitor
 
-This project monitors **Hot Wheels products on FirstCry** and sends notifications to you via **Telegram and/or Email** when selected items are back in stock for your chosen pincode.  
-It runs automatically every 15 minutes using **GitHub Actions**, so it works even when your computer is off.  
+### A community-built restock assistant for collectors—not scalpers
+
+[![Tests](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml/badge.svg)](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml)
+[![GitHub stars](https://img.shields.io/github/stars/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application?style=social)](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/stargazers)
+[![Open issues](https://img.shields.io/github/issues/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application)](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+
+Popular Hot Wheels can disappear from FirstCry before a collector even knows
+they were available. Repeatedly refreshing a product page is frustrating, and
+most people cannot watch a store all day.
+
+This open-source project does that repetitive checking for you. It monitors
+the products and pincodes you choose and can send a Telegram, email, or
+WhatsApp alert when it finds a clear in-stock signal. You still review the
+product and complete checkout yourself on FirstCry.
+
+> [!IMPORTANT]
+> This project does **not** add products to a cart, bypass queues or CAPTCHAs,
+> make payments, or guarantee a purchase. It is an independent community
+> project and is not affiliated with FirstCry, Mattel, or Hot Wheels.
+
+If this mission matters to you, please [star the repository](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application),
+share honest feedback, or contribute a fix. One star may look small, but it
+helps more collectors and open-source contributors discover the project.
 
 ---
 
-## 🚀 Features
-- Add products (by URL + pincode) to monitor
-- Notifications via **Telegram** and/or **Email**
-- GitHub Actions automation → no local machine needed
-- Update product list directly from **GitHub Issues**
-- Always checks stock at **MRP price** (FirstCry always sells MRP)
+## 🌟 A superstar open-source project in the making
+
+The ambition is simple: build the most transparent, useful, and
+community-friendly Hot Wheels availability assistant we can—one careful
+improvement at a time.
+
+This project has already started conversations beyond GitHub. The maintainer
+has received messages through X and LinkedIn from collectors who reported that
+the alerts helped them notice availability and complete orders for Hot Wheels
+they wanted. Thank you to everyone who tested the project, shared a result,
+reported a failure, or suggested an improvement.
+
+Those stories are user-reported experiences, not a promise that every check or
+purchase will succeed. Stock can change in seconds, store pages can change,
+and FirstCry controls checkout. We would rather earn trust by being honest
+than attract attention with impossible guarantees.
+
+The next chapter needs more people:
+
+- collectors who can explain real frustrations;
+- beginners looking for a welcoming first open-source contribution;
+- Python developers who enjoy automation and reliability;
+- testers who can reproduce edge cases;
+- security-minded contributors who can challenge unsafe assumptions;
+- documentation writers and designers who can make the project easier; and
+- community members who can star, share, and give constructive feedback.
+
+You do not need to be an expert. A clear bug report, a documentation
+correction, or a reproducible test is a real contribution.
 
 ---
 
-## 📂 Project Structure
+## 🧭 Quick navigation
+
+- [What the project does](#-what-the-project-does)
+- [How it works](#-how-it-works-in-simple-words)
+- [Choose how to run it](#-choose-how-to-run-it)
+- [Five-minute local setup](#-five-minute-local-setup)
+- [Automatic GitHub Actions setup](#automatic-github-actions-setup)
+- [Telegram bot setup](#-optional-private-telegram-bot)
+- [Configuration examples](#configuration-reference)
+- [Testing](#-testing-the-project)
+- [Known limitations](#-honest-limitations)
+- [Contributing](#-help-build-the-project)
+- [Frequently asked questions](#-frequently-asked-questions)
+
+---
+
+## ✅ What the project does
+
+In plain language, you give the monitor three important details:
+
+1. the FirstCry product page;
+2. the delivery pincode you care about; and
+3. where you want to receive an alert.
+
+The monitor then checks the page on a schedule. It classifies the result as:
+
+- **in stock** when the page contains a clear purchase signal;
+- **out of stock** when the page contains an explicit unavailable signal; or
+- **unknown** when the request failed, FirstCry returned a challenge page, or
+  the page did not contain enough trustworthy evidence.
+
+The `unknown` state is important. A network error must never be treated as
+proof that a product is unavailable—or available.
+
+### Current capabilities
+
+- Monitor multiple product URL and pincode combinations.
+- Run locally on Windows, macOS, or Linux with Python.
+- Run every 15 minutes using GitHub Actions.
+- Send notifications through Telegram, email, and/or WhatsApp.
+- Record delivery separately for every configured channel.
+- Retry failed notification channels with bounded exponential backoff.
+- Avoid repeatedly notifying a channel that already succeeded.
+- Preserve state across independent GitHub-hosted runners.
+- Reject stale state writes instead of overwriting newer alert history.
+- Provide a private, single-owner Telegram browsing interface.
+- Run automated regression and committed-secret checks on pull requests.
+
+### What it deliberately does not do
+
+- It does not purchase products automatically.
+- It does not store payment or FirstCry account credentials.
+- It does not bypass retailer protections, queues, or access controls.
+- It does not guarantee that an item will remain available until checkout.
+- It does not encourage bulk buying or resale automation.
+
+The goal is to help genuine collectors receive timely information—not to give
+scalpers another purchasing bot.
+
+---
+
+## 🧠 How it works in simple words
+
+```text
+Your watchlist
+      │
+      ▼
+The monitor opens each FirstCry product page for your pincode
+      │
+      ▼
+The page is classified as IN STOCK, OUT OF STOCK, or UNKNOWN
+      │
+      ├── OUT OF STOCK or UNKNOWN ──► no availability alert
+      │
+      └── IN STOCK
+              │
+              ▼
+      Telegram / Email / WhatsApp
+              │
+              ▼
+      You open FirstCry and complete checkout yourself
 ```
-.
-├── .github/workflows/
-│   ├── monitor.yml            # Runs monitor every 15 minutes
-│   └── secret-scan.yml        # Tests and scans committed files
-├── hotwheels-monitor/
-│   ├── monitor.py             # Main script
-│   ├── requirements.txt       # Python dependencies
-│   └── config.yaml            # Canonical watchlist
-└── scripts/
-    └── issue_handler.py       # Canonical Issue command handler
-```
+
+The monitor saves what it observed and which notification channels confirmed
+delivery. If Telegram succeeds but email fails, Telegram is not spammed again;
+only email remains eligible for retry.
+
+When GitHub Actions runs the monitor, durable state is stored in a versioned
+document on a dedicated `monitor-state` branch. Scheduled and manually started
+runs share a concurrency group so they do not normally overlap. State writes
+also use Git's previous blob revision, which prevents an older runner from
+silently replacing newer information.
 
 ---
 
-## ⚙️ Setup Instructions
+## 🖥 Choose how to run it
 
-### 1. Fork or Create Private Repo
-- Create a **private GitHub repository**.
-- Upload the project files (`monitor.py`, `.github/`, etc.).
+### Option A: Run locally
 
-### 2. Add GitHub Secrets
-Go to **Repo → Settings → Secrets and variables → Actions** and add:
+Choose this if you want to experiment, develop, or keep the program running on
+your own computer.
 
-#### Telegram (optional but recommended)
-- `TELEGRAM_BOT_TOKEN` = your bot token  
-- `TELEGRAM_CHAT_ID` = your chat ID  
-- `TELEGRAM_OWNER_ID` = your positive numeric Telegram user ID; required for the interactive bot
+**Advantages:** easiest to debug and no GitHub Actions configuration.
 
-#### Email (optional)
-- `SMTP_HOST`
-- `SMTP_PORT`
-- `SMTP_USERNAME`
-- `SMTP_PASSWORD`
-- `SMTP_FROM_EMAIL`
-- `SMTP_TO_EMAILS` (comma separated list)
+**Trade-off:** monitoring stops when your computer or process stops.
 
-### 3. First Time Setup (Local)
-Run this locally once to add products:
+### Option B: Run with GitHub Actions
+
+Choose this if you want scheduled checks without leaving your computer on.
+
+**Advantages:** GitHub starts the workflow every 15 minutes and preserves
+monitor state on a dedicated branch.
+
+**Trade-off:** you must configure repository secrets correctly, and hosted
+automation depends on GitHub and FirstCry being reachable.
+
+### Option C: Run the private Telegram interface
+
+Choose this if you want a menu for browsing products and viewing the shared
+watchlist.
+
+**Important:** the current bot is intentionally single-owner. It requires your
+numeric Telegram user ID and rejects other users and group chats.
+
+---
+
+## 🚀 Five-minute local setup
+
+### Requirements
+
+- Python 3.11 or newer
+- Git
+- A Telegram bot, email account, or Twilio WhatsApp configuration if you want
+  notifications
+
+### 1. Download the project
+
 ```bash
-pip install -r requirements.txt
+git clone https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application.git
+cd Firstcry-Stock-Monitoring-Notification-Application/hotwheels-monitor
+```
+
+### 2. Create an isolated Python environment
+
+On macOS or Linux:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+On Windows PowerShell:
+
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+```
+
+### 3. Install the declared packages
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+### 4. Create your private environment file
+
+On macOS or Linux:
+
+```bash
+cp env.example .env
+```
+
+On Windows PowerShell:
+
+```powershell
+Copy-Item env.example .env
+```
+
+Open `.env` and replace only the placeholders for the channels you want to
+use. Never commit this file. The repository ignores real `.env` files.
+
+### 5. Add real products to `config.yaml`
+
+Edit `hotwheels-monitor/config.yaml` using the format shown in the
+[configuration reference](#configuration-reference). Remove fake, empty, or
+malformed examples before running unattended monitoring.
+
+### 6. Test notifications
+
+```bash
+python monitor.py --test
+```
+
+### 7. Run one monitoring pass
+
+```bash
+python monitor.py --ci
+```
+
+For the interactive terminal menu:
+
+```bash
 python monitor.py
 ```
-This will create `config.yaml` with your product list and pincode.  
-Commit + push it to GitHub.
-
-### 4. Automated Runs
-- GitHub Actions (`.github/workflows/monitor.yml`) runs every 15 minutes.
-- You’ll get notifications on Telegram/Email when products are in stock.
-
-#### Durable alert state
-
-Hosted runners do not keep local files between jobs. The monitor workflow
-therefore stores a versioned state document at `state/v1.json` on a dedicated
-`monitor-state` branch. The branch is created automatically after the first
-state change; it must not be deleted or edited by hand.
-
-Scheduled and manual runs share the `hotwheels-monitor-state` concurrency
-group, so a second run waits for the first. Every state update also includes
-the previously loaded Git blob revision. GitHub rejects a stale write instead
-of allowing it to overwrite newer alert history, and the workflow fails
-visibly if durable state cannot be saved. The state branch's commit history is
-the recovery trail for an accidental or invalid update.
-
-Local runs continue to use the ignored `state.json` file. Delivery is
-at-least-once: a provider accepting a message immediately before the runner is
-forcibly terminated can still cause a retry, because external notification
-providers and GitHub state are not one transaction.
 
 ---
 
-## 📝 GitHub Issue command contract
+<a id="automatic-github-actions-setup"></a>
 
-The canonical parser is `scripts/issue_handler.py` and it always updates
-`hotwheels-monitor/config.yaml`, regardless of its working directory. Use one
-of these exact formats:
+## ⚙️ Automatic GitHub Actions setup
+
+The workflow is located at `.github/workflows/monitor.yml` and is configured
+for scheduled and manual execution.
+
+### 1. Fork this repository
+
+Use GitHub's **Fork** button. A private repository is preferable if your
+watchlist or pincodes should not be public.
+
+### 2. Replace the example watchlist
+
+Edit `hotwheels-monitor/config.yaml` in your fork and commit real, validated
+FirstCry product URLs and pincodes.
+
+### 3. Add repository secrets
+
+Open:
+
+**Settings → Secrets and variables → Actions → New repository secret**
+
+Add only the channels you plan to use.
+
+#### Telegram notifications
+
+| Secret | Purpose |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Token provided by BotFather |
+| `TELEGRAM_CHAT_ID` | Private destination for stock alerts |
+
+#### Email notifications
+
+| Secret | Purpose |
+| --- | --- |
+| `SMTP_HOST` | SMTP server hostname |
+| `SMTP_PORT` | Usually `587` for TLS |
+| `SMTP_USERNAME` | SMTP login name |
+| `SMTP_PASSWORD` | SMTP or application password |
+| `SMTP_FROM_EMAIL` | Sender address |
+| `SMTP_TO_EMAILS` | Comma-separated recipient addresses |
+| `SMTP_USE_TLS` | Usually `true` |
+
+#### WhatsApp through Twilio
+
+| Secret | Purpose |
+| --- | --- |
+| `TWILIO_ACCOUNT_SID` | Twilio account identifier |
+| `TWILIO_AUTH_TOKEN` | Twilio authentication token |
+| `TWILIO_WHATSAPP_FROM` | Twilio WhatsApp sender |
+| `TWILIO_WHATSAPP_TO` | Your WhatsApp destination |
+
+### 4. Run it manually before trusting the schedule
+
+Open **Actions → HotWheels Monitor → Run workflow**. Read the complete log and
+confirm that the monitor checked the intended products without exposing a
+secret.
+
+### 5. Understand durable state
+
+After the first state change, the workflow creates a `monitor-state` branch and
+stores a versioned `state/v1.json` document there. Do not manually edit or
+delete that branch. Its commit history is the recovery trail for monitoring
+state.
+
+If state cannot be loaded or safely saved, the workflow fails visibly rather
+than silently starting with an empty history and generating repeated alerts.
+
+---
+
+## 🤖 Optional private Telegram bot
+
+The Telegram interface is separate from scheduled stock alerts. It provides a
+menu for browsing, inspecting the watchlist, and testing notifications.
+
+Add these values to your local `.env`:
+
+```env
+TELEGRAM_BOT_TOKEN=replace_with_your_bot_token
+TELEGRAM_CHAT_ID=replace_with_your_private_chat_id
+TELEGRAM_OWNER_ID=replace_with_your_positive_numeric_user_id
+TELEGRAM_MAX_REQUESTS_PER_MINUTE=30
+TELEGRAM_MAX_WATCHLIST_ITEMS=50
+```
+
+Then start the bot from `hotwheels-monitor/`:
+
+```bash
+python telegram_bot.py
+```
+
+Open a private chat with the bot you created through BotFather and send
+`/start`.
+
+For safety:
+
+- the bot refuses to start without `TELEGRAM_OWNER_ID`;
+- commands, callbacks, and messages must come from that exact user ID;
+- even the owner is rejected in group chats to prevent watchlist disclosure;
+- owner requests and unauthorized denial responses are rate-limited; and
+- Telegram additions stop at the configured watchlist quota.
+
+This is a single-owner model. Adding several allowed IDs would not create real
+multi-user privacy because the project currently has one shared watchlist.
+
+---
+
+<a id="configuration-reference"></a>
+
+## 🛠️ Configuration reference
+
+The canonical watchlist is `hotwheels-monitor/config.yaml`.
+
+```yaml
+products:
+  - id: hotwheels-example-1
+    title: Hot Wheels Example Car
+    url: https://www.firstcry.com/replace-with-a-real-product-path/product-detail
+    pincode: "400001"
+
+delay_between_requests: 3
+```
+
+Every product needs:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | A unique identifier used to associate the product with saved state |
+| `title` | A human-readable name shown in alerts |
+| `url` | The real HTTPS FirstCry product-detail URL |
+| `pincode` | The six-digit delivery pincode to check |
+
+Keep pincodes quoted so YAML treats them as text. Do not place passwords,
+tokens, email credentials, cookies, or payment information in this file.
+
+### GitHub Issue command parser
+
+The repository contains one canonical parser at `scripts/issue_handler.py`.
+Its contract is:
 
 **Add product** — issue title: `Add product`
 
@@ -109,45 +424,237 @@ Pincode: 400001
 
 **List products** — issue title: `List products` with an empty body.
 
-Malformed commands receive a correction comment and remain open without
-changing configuration. The Issue-triggered workflow is intentionally not
-enabled until the authorization and URL-validation requirements in #10 are
-implemented; wiring this handler to untrusted public issues would be unsafe.
+The Issue-triggered workflow is intentionally not active yet. Before a
+write-capable workflow can safely process public Issue events, actor
+authorization and strict FirstCry URL validation must be completed. Do not
+connect the handler to untrusted events prematurely.
 
 ---
 
-## 🔒 Notes
-- Keep repo **private** (your product list + emails are stored here).
-- The Telegram interface is deliberately single-owner. It fails closed without
-  `TELEGRAM_OWNER_ID` and accepts commands, callbacks, and messages only from
-  that user in their private chat with the bot. Group chats are rejected so
-  watchlist data is not exposed to other members.
-- Keep credentials in `.env` locally or GitHub Actions secrets. Never put
-  credentials in `config.yaml`, issues, logs, or source files.
-- Real `.env` files are ignored by Git. Before committing, run
-  `python scripts/check_secrets.py --staged` as an additional safety check.
-- If a credential is ever committed, deleting the file is not enough: rotate
-  the credential immediately and follow [SECURITY.md](SECURITY.md).
-- FirstCry may rate-limit scraping if abused. Default is every 15 minutes.
+## 🧪 Testing the project
+
+From the repository root, run the deterministic regression suite:
+
+```bash
+python -m unittest discover -s tests -p "test_*.py" -v
+```
+
+Compile the main Python modules:
+
+```bash
+python -m py_compile \
+  hotwheels-monitor/monitor.py \
+  hotwheels-monitor/state_store.py \
+  hotwheels-monitor/telegram_bot.py \
+  scripts/issue_handler.py
+```
+
+Scan tracked files for common secret patterns:
+
+```bash
+python scripts/check_secrets.py --tracked
+```
+
+Before committing staged changes:
+
+```bash
+python scripts/check_secrets.py --staged
+```
+
+Tests use simulated store pages and mocked notification providers. They should
+never send real Telegram, email, WhatsApp, or FirstCry requests. Live checks
+belong in an explicitly manual, secret-gated smoke test.
+
+The hosted pull-request check runs the regression suite and committed-file
+secret scanner automatically.
 
 ---
 
-## ✅ Example `config.yaml`
-```yaml
-products:
-  - url: "https://www.firstcry.com/hotwheels/hot-wheels-car-123/123456"
-    pincode: "400001"
-  - url: "https://www.firstcry.com/hotwheels/hot-wheels-track-789/987654"
-    pincode: "400002"
+## 🧱 Repository map
+
+```text
+.
+├── .github/workflows/
+│   ├── monitor.yml              # Scheduled/manual stock monitoring
+│   └── secret-scan.yml          # Pull-request tests and secret checks
+├── hotwheels-monitor/
+│   ├── config.yaml              # Canonical watchlist
+│   ├── env.example              # Environment variable template
+│   ├── firstcry_scraper.py      # Catalog and product-page scraping
+│   ├── monitor.py               # Monitoring and notification orchestration
+│   ├── requirements.txt         # Application dependencies
+│   ├── state_store.py           # Local and GitHub-backed state storage
+│   ├── stock_status.py          # Conservative stock classification
+│   ├── telegram_bot.py          # Private owner-only Telegram interface
+│   └── TESTING_GUIDE.md         # Additional testing notes
+├── scripts/
+│   ├── check_secrets.py         # Lightweight repository secret scanner
+│   └── issue_handler.py         # Canonical Issue command parser
+├── tests/                       # Deterministic regression tests
+├── SECURITY.md                  # Responsible security reporting
+└── README.md                    # You are here
 ```
 
 ---
 
-### 🔮 Future Ideas
-- Support more e-commerce sites (Amazon, Flipkart, etc.)
-- Push notifications to WhatsApp
-- Web dashboard to view stock history
+## ⚠️ Honest limitations
+
+This is an actively improving community project, not a finished commercial
+service. Important limitations include:
+
+- FirstCry can change its HTML, wording, bot protection, or endpoints at any
+  time, which can temporarily break classification.
+- A successful alert does not reserve stock. Another buyer may complete
+  checkout first.
+- Network failures, challenge pages, and ambiguous content are reported as
+  `unknown`; they are not availability evidence.
+- Notification delivery is at-least-once, not mathematically exactly-once. A
+  hard crash after a provider accepts a message but before state persistence
+  may produce a retry.
+- The default configuration must be reviewed and replaced before unattended
+  use.
+- The Telegram interface is single-owner, not a multi-tenant hosted service.
+- Rate limiting is process-local and resets when the Telegram process restarts.
+- Issue-driven repository writes remain disabled until their authorization and
+  URL-validation boundary is complete.
+- Checkout and order placement are not implemented.
+
+Please review the [open issues](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues)
+before treating the project as production-ready.
+
+Honesty is a feature: if you find a case where the software says something it
+cannot prove, please report it.
 
 ---
 
-💡 Now just add products, and relax — you’ll be pinged the moment HotWheels come back in stock!
+## 🙌 Help build the project
+
+This project can become a superstar repository only if it is useful,
+trustworthy, and welcoming. Stars help visibility, but thoughtful
+contributions build the product.
+
+### You can help without writing code
+
+- Reproduce an issue and describe every step clearly.
+- Share sanitized HTML characteristics when FirstCry changes a page.
+- Correct confusing or inaccurate documentation.
+- Test setup instructions on Windows, macOS, or Linux.
+- Suggest clearer Telegram messages or accessibility improvements.
+- Share the repository with ethical collectors and developers.
+- Star the project if you genuinely want to follow its progress.
+
+### Development areas that need contributors
+
+- safer URL and pincode validation;
+- scraper fixtures and resilience;
+- bounded network retries and run-health reporting;
+- atomic configuration updates and stable product identifiers;
+- Telegram responsiveness, cache freshness, and watchlist management;
+- packaging, dependency locking, and reproducible installation;
+- security review and threat modeling;
+- documentation, onboarding, and multilingual explanations; and
+- an ethical design for future checkout assistance that does not store payment
+  credentials or enable bulk buying.
+
+### A beginner-friendly contribution flow
+
+1. Read the relevant [issue](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues).
+2. Comment with the approach you plan to take.
+3. Fork the repository and create a focused branch.
+4. Add or update a regression test.
+5. Run the complete test and secret-scan commands.
+6. Open a pull request explaining the behavior, evidence, and limitations.
+7. Respond respectfully to review feedback.
+
+Small, focused pull requests are easier to verify and safer to merge than one
+large change that attempts to solve everything.
+
+### Contribution principles
+
+- Do not fabricate success, stock, prices, products, or user stories.
+- Do not commit secrets, personal information, cookies, or payment data.
+- Do not add retailer bypasses, aggressive scraping, or bulk-purchase features.
+- Prefer conservative `unknown` results over confident guesses.
+- Include tests for failure paths, not only happy paths.
+- Be kind to beginners and precise during technical review.
+
+---
+
+## 🔐 Security and privacy
+
+- Keep real credentials in `.env` locally or GitHub Actions secrets.
+- Never include credentials in `config.yaml`, issues, screenshots, logs, or
+  pull requests.
+- Prefer a private fork if product interests or pincodes are sensitive.
+- Rotate a credential immediately if it is exposed; deleting a commit is not
+  sufficient.
+- Review [`SECURITY.md`](SECURITY.md) before reporting a vulnerability.
+
+The monitor does not need your FirstCry password, payment card, OTP, or account
+session. Any feature requesting those values should be treated as suspicious.
+
+---
+
+## ❓ Frequently asked questions
+
+### Does this automatically buy Hot Wheels?
+
+No. It checks configured product pages and can send an availability alert. You
+decide whether to visit FirstCry and complete checkout.
+
+### Does an alert guarantee that I can order the product?
+
+No. Availability can change between the check, notification delivery, and
+checkout.
+
+### Why not build a fast auto-buy bot?
+
+The project is intended to help collectors, not automate bulk purchasing or
+bypass retailer protections. Reliability, transparency, and fair use come
+first.
+
+### Can I use it without Telegram?
+
+Yes. Configure email or WhatsApp, or combine several notification channels.
+
+### Must my computer remain switched on?
+
+Only for local monitoring. GitHub Actions can perform scheduled checks on
+hosted runners after the repository and secrets are configured.
+
+### Can several people share the Telegram bot?
+
+Not safely today. The bot deliberately accepts one owner because the watchlist
+is shared. True multi-user support needs per-user storage and privacy controls.
+
+### Why did the monitor report `unknown`?
+
+The page may have failed to load, returned a challenge, or lacked reliable
+stock evidence. `Unknown` protects you from a false claim.
+
+### Is this project production-ready?
+
+Not yet. It has meaningful automated coverage and several reliability
+improvements, but open production and security issues remain. Review them
+before unattended use.
+
+### How can I thank or support the maintainer?
+
+Give the repository a genuine star, share a reproducible result, improve the
+documentation, review an issue, or contribute a tested fix. Constructive help
+is more valuable than hype.
+
+---
+
+## ⭐ Join the collector-and-builder community
+
+If you are tired of learning about a Hot Wheels restock after it is already
+gone, help us build something better—openly, carefully, and for the community.
+
+- ⭐ [Star the repository](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application)
+- 🐛 [Report a reproducible problem](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues/new)
+- 🛠️ [Choose an issue and contribute](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues)
+- 🔎 [Review active pull requests](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/pulls)
+
+Thank you to every collector, tester, developer, and supporter helping turn
+this ambitious idea into a reliable open-source tool. 🚗💨
