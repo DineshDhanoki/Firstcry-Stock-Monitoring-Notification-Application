@@ -7,6 +7,8 @@ Interactive bot with menus and product browsing
 import os
 import json
 import logging
+import time
+from collections import defaultdict, deque
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from dotenv import load_dotenv
@@ -23,10 +25,66 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 # Configuration
 CONFIG_FILE = "config.yaml"
 STATE_FILE = "bot_state.json"
+DEFAULT_RATE_LIMIT = 30
+DEFAULT_WATCHLIST_LIMIT = 50
+
+
+def positive_int_env(name, default, maximum):
+    """Read a bounded positive integer without accepting an unsafe fallback."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logging.warning("%s must be an integer; using %s", name, default)
+        return default
+    if value < 1 or value > maximum:
+        logging.warning("%s must be between 1 and %s; using %s", name, maximum, default)
+        return default
+    return value
+
+
+def owner_id_from_env():
+    """Return the configured owner ID, failing closed on missing/invalid input."""
+    raw = os.getenv("TELEGRAM_OWNER_ID", "").strip()
+    try:
+        owner_id = int(raw)
+    except ValueError:
+        return None
+    return owner_id if owner_id > 0 else None
+
+
+class SlidingWindowRateLimiter:
+    def __init__(self, limit, window_seconds=60, clock=None):
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.clock = clock or time.monotonic
+        self.events = defaultdict(deque)
+
+    def allow(self, user_id):
+        now = self.clock()
+        cutoff = now - self.window_seconds
+        events = self.events[user_id]
+        while events and events[0] <= cutoff:
+            events.popleft()
+        if len(events) >= self.limit:
+            return False
+        events.append(now)
+        return True
 
 class HotWheelsBot:
     def __init__(self):
         self.bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
+        self.owner_user_id = owner_id_from_env()
+        self.watchlist_limit = positive_int_env(
+            "TELEGRAM_MAX_WATCHLIST_ITEMS", DEFAULT_WATCHLIST_LIMIT, 500
+        )
+        rate_limit = positive_int_env(
+            "TELEGRAM_MAX_REQUESTS_PER_MINUTE", DEFAULT_RATE_LIMIT, 120
+        )
+        self.rate_limiter = SlidingWindowRateLimiter(rate_limit)
+        self.denial_rate_limiter = SlidingWindowRateLimiter(3)
         self.scraper = FirstCryScraper()
         self.products_cache = {}
         self.user_states = {}  # Track user interaction states
@@ -53,6 +111,61 @@ class HotWheelsBot:
             [InlineKeyboardButton("🧪 Test Notifications", callback_data="test")]
         ]
         return InlineKeyboardMarkup(keyboard)
+
+    @staticmethod
+    def _user_and_chat(update):
+        user = getattr(update, "effective_user", None)
+        chat = getattr(update, "effective_chat", None)
+        if user is None and getattr(update, "callback_query", None):
+            user = update.callback_query.from_user
+        if user is None and getattr(update, "message", None):
+            user = update.message.from_user
+        if chat is None and getattr(update, "callback_query", None):
+            chat = getattr(update.callback_query.message, "chat", None)
+        if chat is None and getattr(update, "message", None):
+            chat = getattr(update.message, "chat", None)
+        return user, chat
+
+    async def _reject_update(self, update, text):
+        query = getattr(update, "callback_query", None)
+        if query is not None:
+            await query.answer(text, show_alert=True)
+            return
+        message = getattr(update, "message", None)
+        if message is not None:
+            await message.reply_text(text)
+
+    async def authorize_update(self, update):
+        """Authorize one external update before any read, scrape, or mutation."""
+        user, chat = self._user_and_chat(update)
+        user_id = getattr(user, "id", None)
+        chat_id = getattr(chat, "id", None)
+        chat_type = getattr(chat, "type", None)
+
+        authorized = (
+            self.owner_user_id is not None
+            and user_id == self.owner_user_id
+            and chat_type == "private"
+            and chat_id == user_id
+        )
+        if not authorized:
+            if self.denial_rate_limiter.allow(user_id):
+                logging.warning(
+                    "Denied Telegram update from user_id=%s chat_id=%s",
+                    user_id,
+                    chat_id,
+                )
+                await self._reject_update(update, "⛔ This is a private owner-only bot.")
+            return False
+
+        if not self.rate_limiter.allow(user_id):
+            logging.warning("Rate-limited Telegram owner user_id=%s", user_id)
+            await self._reject_update(
+                update,
+                "⏳ Too many requests. Please wait a minute and try again.",
+            )
+            return False
+        return True
     
     def get_pincode_menu(self):
         """Get pincode selection menu"""
@@ -95,6 +208,8 @@ class HotWheelsBot:
     
     async def start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /start command"""
+        if not await self.authorize_update(update):
+            return
         welcome_text = """
 🤖 **Welcome to HotWheels Monitor Bot!**
 
@@ -115,6 +230,8 @@ Choose an option below:
     
     async def handle_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle callback queries"""
+        if not await self.authorize_update(update):
+            return
         query = update.callback_query
         await query.answer()
         
@@ -282,6 +399,13 @@ Choose an option below:
         if existing:
             await query.answer("❌ Product already in watchlist!")
             return
+
+        if len(config.get("products", [])) >= self.watchlist_limit:
+            await query.answer(
+                f"❌ Watchlist limit reached ({self.watchlist_limit} products).",
+                show_alert=True,
+            )
+            return
         
         # Add to watchlist
         new_product = {
@@ -344,6 +468,8 @@ Choose an option below:
         """Handle text messages"""
         if not update.message or not update.message.from_user:
             return
+        if not await self.authorize_update(update):
+            return
             
         user_id = update.message.from_user.id
         text = update.message.text.strip()
@@ -378,6 +504,12 @@ Choose an option below:
         """Start the bot"""
         if not self.bot_token:
             logging.error("TELEGRAM_BOT_TOKEN not found in environment variables!")
+            return
+        if self.owner_user_id is None:
+            logging.error(
+                "TELEGRAM_OWNER_ID is required and must be a positive Telegram user ID; "
+                "refusing to start an unauthenticated bot"
+            )
             return
         
         application = Application.builder().token(self.bot_token).build()

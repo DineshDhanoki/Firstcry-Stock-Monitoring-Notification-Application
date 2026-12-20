@@ -46,6 +46,7 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
 #### Telegram (optional but recommended)
 - `TELEGRAM_BOT_TOKEN` = your bot token  
 - `TELEGRAM_CHAT_ID` = your chat ID  
+- `TELEGRAM_OWNER_ID` = your positive numeric Telegram user ID; required for the interactive bot
 
 #### Email (optional)
 - `SMTP_HOST`
@@ -109,6 +110,10 @@ The Action will update `config.yaml` automatically.
 
 ## 🔒 Notes
 - Keep repo **private** (your product list + emails are stored here).
+- The Telegram interface is deliberately single-owner. It fails closed without
+  `TELEGRAM_OWNER_ID` and accepts commands, callbacks, and messages only from
+  that user in their private chat with the bot. Group chats are rejected so
+  watchlist data is not exposed to other members.
 - Keep credentials in `.env` locally or GitHub Actions secrets. Never put
   credentials in `config.yaml`, issues, logs, or source files.
 - Real `.env` files are ignored by Git. Before committing, run

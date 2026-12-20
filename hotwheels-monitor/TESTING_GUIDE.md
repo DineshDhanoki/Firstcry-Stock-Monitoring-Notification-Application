@@ -43,6 +43,7 @@ pip install -r requirements.txt
    ```env
    TELEGRAM_BOT_TOKEN=your_actual_bot_token_here
    TELEGRAM_CHAT_ID=your_actual_chat_id_here
+   TELEGRAM_OWNER_ID=your_positive_numeric_user_id_here
    ```
 
 4. **Test Telegram:**
@@ -133,6 +134,7 @@ This will:
    ```
    TELEGRAM_BOT_TOKEN
    TELEGRAM_CHAT_ID
+   TELEGRAM_OWNER_ID
    SMTP_HOST
    SMTP_PORT
    SMTP_USERNAME

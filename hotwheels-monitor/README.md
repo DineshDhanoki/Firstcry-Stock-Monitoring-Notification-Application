@@ -58,6 +58,9 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
 #### Telegram (optional but recommended)
 - `TELEGRAM_BOT_TOKEN` = your bot token  
 - `TELEGRAM_CHAT_ID` = your chat ID  
+- `TELEGRAM_OWNER_ID` = your positive numeric Telegram user ID (required to run the interactive bot)
+- `TELEGRAM_MAX_REQUESTS_PER_MINUTE` = optional owner rate limit (default `30`)
+- `TELEGRAM_MAX_WATCHLIST_ITEMS` = optional watchlist quota (default `50`)
 
 #### Email (optional)
 - `SMTP_HOST`
@@ -104,10 +107,16 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
    ```
 
 5. **Use the bot in Telegram:**
-   - Search for `@Hotwheels_stock_bot`
+   - Open a private chat with the bot you created through BotFather
    - Send `/start` to see the menu
    - Browse HotWheels products and add to watchlist
    - Test notifications through the bot
+
+   The current storage model is intentionally **single-owner**. The bot refuses
+   to start without `TELEGRAM_OWNER_ID`, rejects every command/callback/message
+   from other user IDs, and also rejects group chats so watchlist contents
+   cannot be exposed to group members. Do not publish the bot username as a
+   substitute for access control.
 
 ### 4. Automated Runs
 - GitHub Actions (`.github/workflows/monitor.yml`) runs every 15 minutes.
