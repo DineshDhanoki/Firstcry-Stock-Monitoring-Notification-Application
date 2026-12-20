@@ -68,6 +68,25 @@ Commit + push it to GitHub.
 - GitHub Actions (`.github/workflows/monitor.yml`) runs every 15 minutes.
 - You’ll get notifications on Telegram/Email when products are in stock.
 
+#### Durable alert state
+
+Hosted runners do not keep local files between jobs. The monitor workflow
+therefore stores a versioned state document at `state/v1.json` on a dedicated
+`monitor-state` branch. The branch is created automatically after the first
+state change; it must not be deleted or edited by hand.
+
+Scheduled and manual runs share the `hotwheels-monitor-state` concurrency
+group, so a second run waits for the first. Every state update also includes
+the previously loaded Git blob revision. GitHub rejects a stale write instead
+of allowing it to overwrite newer alert history, and the workflow fails
+visibly if durable state cannot be saved. The state branch's commit history is
+the recovery trail for an accidental or invalid update.
+
+Local runs continue to use the ignored `state.json` file. Delivery is
+at-least-once: a provider accepting a message immediately before the runner is
+forcibly terminated can still cause a retry, because external notification
+providers and GitHub state are not one transaction.
+
 ---
 
 ## 📝 Managing Products via GitHub Issues

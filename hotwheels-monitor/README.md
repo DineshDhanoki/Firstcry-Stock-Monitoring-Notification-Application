@@ -113,6 +113,24 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
 - GitHub Actions (`.github/workflows/monitor.yml`) runs every 15 minutes.
 - You’ll get notifications on Telegram/Email when products are in stock.
 
+#### State persistence and recovery
+
+GitHub-hosted runners use `MONITOR_STATE_BACKEND=github`. State is stored as a
+versioned `state/v1.json` document on the automatically created
+`monitor-state` branch, rather than in Actions cache or a runner-local file.
+All scheduled/manual monitor jobs use one non-cancelling concurrency group,
+and writes use the last loaded Git blob SHA as an optimistic revision. A stale
+writer fails instead of replacing newer state.
+
+Do not delete or manually edit the state branch. Its commit history is the
+recovery trail. A malformed or unsupported state version stops monitoring
+instead of silently resetting alert history. Local execution continues to use
+the ignored `state.json` file.
+
+This design provides at-least-once notification delivery. It cannot make an
+external provider acknowledgement and a GitHub state commit one atomic
+transaction, so a hard termination in that narrow interval may cause a retry.
+
 ---
 
 ## 📝 Managing Products via GitHub Issues
