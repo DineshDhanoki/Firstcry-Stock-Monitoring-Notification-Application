@@ -1,4 +1,5 @@
 import requests, yaml, json, os, time, logging, sys, argparse
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
 
@@ -6,6 +7,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 CONFIG_FILE = "config.yaml"
 STATE_FILE = "state.json"
+RETRY_BASE_SECONDS = 60
+RETRY_MAX_SECONDS = 3600
 
 # ---------- Helpers ----------
 def load_yaml(path=CONFIG_FILE):
@@ -109,6 +112,85 @@ def previous_stock_status(entry):
         return StockStatus.IN_STOCK if entry["in_stock"] else StockStatus.OUT_OF_STOCK
     return None
 
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def retry_delay_seconds(attempts):
+    """Return capped exponential delay after a failed delivery attempt."""
+    exponent = min(6, max(0, int(attempts) - 1))
+    return min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * (2 ** exponent))
+
+
+def retry_is_due(record, now):
+    if record.get("delivered"):
+        return False
+    retry_at = record.get("next_retry_at")
+    if not retry_at:
+        return True
+    try:
+        parsed = datetime.fromisoformat(retry_at)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return True
+    return now >= parsed
+
+
+def attempt_channel_delivery(sender, record, now):
+    """Attempt one channel and return its updated persistent delivery record."""
+    updated = dict(record or {})
+    if not retry_is_due(updated, now):
+        return updated, None
+
+    try:
+        attempts = max(0, int(updated.get("attempts", 0))) + 1
+    except (TypeError, ValueError):
+        attempts = 1
+
+    try:
+        success = bool(sender())
+    except Exception:
+        logging.exception("Unexpected notification sender failure")
+        success = False
+    timestamp = now.isoformat()
+    updated.update({
+        "delivered": success,
+        "attempts": attempts,
+        "last_attempt_at": timestamp,
+    })
+
+    if success:
+        updated["delivered_at"] = timestamp
+        updated["next_retry_at"] = None
+        updated.pop("last_error", None)
+    else:
+        delay = retry_delay_seconds(attempts)
+        updated["next_retry_at"] = (now + timedelta(seconds=delay)).isoformat()
+        updated["last_error"] = "provider_rejected_or_unreachable"
+
+    return updated, success
+
+
+def notification_channels(
+    telegram_bot,
+    telegram_chat,
+    smtp_cfg,
+    whatsapp_cfg,
+    subject,
+    message,
+):
+    """Build configured channel callables without treating missing config as success."""
+    channels = {}
+    if telegram_bot and telegram_chat:
+        channels["telegram"] = lambda: send_telegram(telegram_bot, telegram_chat, message)
+    if smtp_cfg:
+        channels["email"] = lambda: send_email(smtp_cfg, subject, message)
+    if whatsapp_cfg:
+        channels["whatsapp"] = lambda: send_whatsapp(whatsapp_cfg, message)
+    return channels
+
 # ---------- Monitor ----------
 def run_monitor(test_mode=False):
     cfg = load_yaml()
@@ -199,21 +281,74 @@ def run_monitor(test_mode=False):
             time.sleep(cfg.get("delay_between_requests", 3))
             continue
 
-        if classification.status == StockStatus.IN_STOCK and last_status != StockStatus.IN_STOCK:
+        if classification.status == StockStatus.OUT_OF_STOCK:
+            state[key] = {
+                "stock_status": StockStatus.OUT_OF_STOCK.value,
+                "delivery": {},
+            }
+            save_state(state)
+            time.sleep(cfg.get("delay_between_requests", 3))
+            continue
+
+        if classification.status == StockStatus.IN_STOCK:
             message = f"✅ {title} is AVAILABLE!\nPincode: {pincode}\n{url}"
             subject = f"[HotWheels Alert] {title} available"
-            
-            # Send notifications to all configured channels
-            if telegram_bot and telegram_chat:
-                send_telegram(telegram_bot, telegram_chat, message)
-            if smtp_cfg:
-                send_email(smtp_cfg, subject, message)
-            if whatsapp_cfg:
-                send_whatsapp(whatsapp_cfg, message)
-            
-            logging.info("Notification sent for %s [%s]", title, pincode)
+            if last_status != StockStatus.IN_STOCK:
+                entry = {
+                    "stock_status": StockStatus.IN_STOCK.value,
+                    "delivery": {},
+                }
+            else:
+                entry = dict(state.get(key) or {})
+                entry["stock_status"] = StockStatus.IN_STOCK.value
+                entry["delivery"] = dict(entry.get("delivery") or {})
 
-        state[key] = {"stock_status": classification.status.value}
+            channels = notification_channels(
+                telegram_bot,
+                telegram_chat,
+                smtp_cfg,
+                whatsapp_cfg,
+                subject,
+                message,
+            )
+            if not channels:
+                logging.error(
+                    "No notification channels configured for %s [%s]; alert remains pending",
+                    title,
+                    pincode,
+                )
+
+            now = utc_now()
+            for channel, sender in channels.items():
+                prior_record = entry["delivery"].get(channel, {})
+                updated_record, success = attempt_channel_delivery(
+                    sender,
+                    prior_record,
+                    now,
+                )
+                entry["delivery"][channel] = updated_record
+                state[key] = entry
+                save_state(state)
+
+                if success is True:
+                    logging.info(
+                        "Notification delivered for %s [%s] via %s",
+                        title,
+                        pincode,
+                        channel,
+                    )
+                elif success is False:
+                    logging.error(
+                        "Notification delivery failed for %s [%s] via %s; retry scheduled at %s",
+                        title,
+                        pincode,
+                        channel,
+                        updated_record["next_retry_at"],
+                    )
+
+            state[key] = entry
+            save_state(state)
+
         time.sleep(cfg.get("delay_between_requests", 3))
 
     save_state(state)
