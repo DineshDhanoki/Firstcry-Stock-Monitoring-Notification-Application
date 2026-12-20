@@ -1,11 +1,27 @@
-# 🚗 Hot Wheels FirstCry Stock Monitor
+<p align="center">
+  <img src="docs/assets/collector-stock-alerts-banner.png" alt="An original die-cast collector car connected to an open-source stock monitor and a mobile availability alert" width="100%">
+  <br>
+  <sub>Illustration only—the car, monitoring interface, and notification are generic.</sub>
+</p>
 
-### A community-built restock assistant for collectors—not scalpers
+<h1 align="center">🚗 Hot Wheels FirstCry Stock Monitor</h1>
 
-[![Tests](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml/badge.svg)](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml)
-[![GitHub stars](https://img.shields.io/github/stars/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application?style=social)](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/stargazers)
-[![Open issues](https://img.shields.io/github/issues/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application)](https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+<p align="center"><strong>A community-built restock assistant for collectors—not scalpers</strong></p>
+
+<p align="center">
+  <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml"><img src="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml/badge.svg" alt="Tests"></a>
+  <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/stargazers"><img src="https://img.shields.io/github/stars/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application?style=social" alt="GitHub stars"></a>
+  <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues"><img src="https://img.shields.io/github/issues/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application" alt="Open issues"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11+"></a>
+</p>
+
+<p align="center">
+  <a href="#-five-minute-local-setup"><strong>🚀 Get started</strong></a>
+  ·
+  <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues"><strong>🤝 Contribute</strong></a>
+  ·
+  <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application"><strong>⭐ Star the project</strong></a>
+</p>
 
 Popular Hot Wheels can disappear from FirstCry before a collector even knows
 they were available. Repeatedly refreshing a product page is frustrating, and
@@ -15,6 +31,14 @@ This open-source project does that repetitive checking for you. It monitors
 the products and pincodes you choose and can send a Telegram, email, or
 WhatsApp alert when it finds a clear in-stock signal. You still review the
 product and complete checkout yourself on FirstCry.
+
+| 1 · Choose | 2 · Monitor | 3 · Get alerted | 4 · Collect |
+| --- | --- | --- | --- |
+| Add a product URL and pincode | Run locally or every 15 minutes on GitHub | Receive Telegram, email, or WhatsApp notification | Open FirstCry and complete checkout yourself |
+
+The hero is an illustration, not proof of a live purchase. Real sanitized
+screenshots and a short demo GIF are the next visual milestone; their exact
+capture rules are documented in [`docs/VISUAL_ASSET_PROMPTS.md`](docs/VISUAL_ASSET_PROMPTS.md).
 
 > [!IMPORTANT]
 > This project does **not** add products to a cart, bypass queues or CAPTCHAs,
