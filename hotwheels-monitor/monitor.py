@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
 from state_store import create_state_store
 from product_validation import ProductInputError, safe_firstcry_get, validate_product
+from config_validation import ConfigValidationError, validate_config
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -17,10 +18,11 @@ _state_store = None
 def load_yaml(path=CONFIG_FILE):
     if os.path.exists(path):
         with open(path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f)
+            return validate_config(yaml.safe_load(f))
     return {"products": [], "delay_between_requests": 3}
 
 def save_yaml(cfg, path=CONFIG_FILE):
+    validate_config(cfg)
     with open(path, "w", encoding="utf-8") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
 
@@ -421,16 +423,25 @@ def menu():
         else:
             print("Invalid option")
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description="HotWheels Stock Monitor")
     parser.add_argument("--ci", action="store_true", help="Run in CI mode (no interactive menu)")
     parser.add_argument("--test", action="store_true", help="Test mode - send test notifications")
     
     args = parser.parse_args()
     
-    if args.ci:
-        run_monitor()
-    elif args.test:
-        run_monitor(test_mode=True)
-    else:
-        menu()
+    try:
+        if args.ci:
+            run_monitor()
+        elif args.test:
+            run_monitor(test_mode=True)
+        else:
+            menu()
+    except ConfigValidationError as error:
+        logging.error("%s", error)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -25,7 +25,8 @@ hotwheels-monitor/
 ├── telegram_bot.py           # Interactive Telegram bot interface
 ├── firstcry_scraper.py       # FirstCry product scraper
 ├── requirements.txt           # Python dependencies
-├── config.yaml                # Product + pincode list (auto-created)
+├── config.yaml                # Safe empty active watchlist
+├── config.example.yaml        # Copy-only commented template
 ├── state.json                 # Cache (do not edit manually)
 ├── .env                       # Environment variables (create from env.example)
 ├── env.example                # Sample environment configuration
@@ -183,13 +184,26 @@ is implemented.
 
 ---
 
-## ✅ Example `config.yaml`
+## ✅ Safe configuration setup
+
+The committed `config.yaml` is empty. Copy the non-production template, add a
+real FirstCry product-detail URL, then validate every row before starting:
+
+```bash
+cp config.example.yaml config.yaml
+python ../scripts/check_config.py config.yaml
+```
+
+The template product is commented out intentionally. A valid active entry has
+all four fields:
+
 ```yaml
 products:
-  - url: "https://www.firstcry.com/hotwheels/hot-wheels-car-123/123456"
+  - id: "my-real-product"
+    title: "My real Hot Wheels product"
+    url: "https://www.firstcry.com/hot-wheels/real-product-name/123456/product-detail"
     pincode: "400001"
-  - url: "https://www.firstcry.com/hotwheels/hot-wheels-track-789/987654"
-    pincode: "400002"
+delay_between_requests: 3
 ```
 
 ---
