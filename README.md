@@ -408,7 +408,7 @@ The canonical watchlist is `hotwheels-monitor/config.yaml`.
 products:
   - id: hotwheels-example-1
     title: Hot Wheels Example Car
-    url: https://www.firstcry.com/replace-with-a-real-product-path/product-detail
+    url: https://www.firstcry.com/hot-wheels/replace-with-real-product/123456/product-detail
     pincode: "400001"
 
 delay_between_requests: 3
@@ -435,23 +435,31 @@ Its contract is:
 
 ```text
 Title: Hot Wheels product name
-URL: https://www.firstcry.com/...
+URL: https://www.firstcry.com/hot-wheels/product-name/123456/product-detail
 Pincode: 400001
 ```
 
 **Remove product** — issue title: `Remove product`
 
 ```text
-URL: https://www.firstcry.com/...
+URL: https://www.firstcry.com/hot-wheels/product-name/123456/product-detail
 Pincode: 400001
 ```
 
 **List products** — issue title: `List products` with an empty body.
 
-The Issue-triggered workflow is intentionally not active yet. Before a
-write-capable workflow can safely process public Issue events, actor
-authorization and strict FirstCry URL validation must be completed. Do not
-connect the handler to untrusted events prematurely.
+The Issue-triggered workflow accepts commands only from the repository owner.
+Additional trusted maintainers can be named explicitly in the repository
+variable `ISSUE_COMMAND_ALLOWED_ACTORS` as a comma-separated list of GitHub
+logins. Everyone else receives a denial and cannot read or change the
+watchlist.
+
+Every write path applies the same policy: six ASCII pincode digits, a bounded
+and normalized title, and an HTTPS URL whose host is exactly
+`www.firstcry.com` and whose path is a product-detail page. The monitor checks
+the values again immediately before each request and refuses redirects that
+leave that host. Invalid legacy configuration entries are logged and skipped;
+they are never fetched.
 
 ---
 

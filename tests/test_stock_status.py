@@ -91,6 +91,27 @@ sys.modules.setdefault("dotenv", dotenv_stub)
 monitor_module = load_module("monitor_under_test", APP / "monitor.py")
 
 
+class MonitorRequestBoundaryTests(unittest.TestCase):
+    def test_invalid_config_url_never_reaches_requests(self):
+        with patch.object(monitor_module.requests, "get") as request:
+            result = monitor_module.fetch_html("http://127.0.0.1/admin", "400001")
+
+        self.assertIsNone(result)
+        request.assert_not_called()
+
+    def test_final_fetch_disables_automatic_redirects(self):
+        response = Mock(status_code=200, text="ok", headers={})
+        response.raise_for_status = Mock()
+        with patch.object(monitor_module.requests, "get", return_value=response) as request:
+            result = monitor_module.fetch_html(
+                "https://www.firstcry.com/hot-wheels/test/1/product-detail",
+                "400001",
+            )
+
+        self.assertEqual("ok", result)
+        self.assertFalse(request.call_args.kwargs["allow_redirects"])
+
+
 class MonitorUnknownStateTests(unittest.TestCase):
     def test_unknown_page_preserves_last_known_state_and_sends_nothing(self):
         state = {"p1_400001": {"stock_status": "out_of_stock"}}

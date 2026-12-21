@@ -30,6 +30,8 @@ class FakeSession:
 class FakeResponse:
     def __init__(self, text="EMPTY"):
         self.text = text
+        self.status_code = 200
+        self.headers = {}
 
     def raise_for_status(self):
         return None
@@ -37,7 +39,7 @@ class FakeResponse:
 
 class FakeLink:
     def get(self, name, default=""):
-        return "/hotwheels/real-product/123" if name == "href" else default
+        return "/hotwheels/real-product/123/product-detail" if name == "href" else default
 
     def get_text(self, strip=False):
         return "Hot Wheels Real Product"
@@ -131,7 +133,7 @@ class CatalogSearchTests(unittest.TestCase):
 
         self.assertEqual(scraper_module.CatalogSearchStatus.SUCCESS, result.status)
         self.assertEqual(1, len(result.products))
-        self.assertEqual("https://www.firstcry.com/hotwheels/real-product/123", result.products[0]["url"])
+        self.assertEqual("https://www.firstcry.com/hotwheels/real-product/123/product-detail", result.products[0]["url"])
         self.assertFalse(result.products[0]["id"].startswith("sample"))
         self.assertEqual("unknown", result.products[0]["stock_status"])
 
@@ -150,7 +152,7 @@ class ProductDetailStockTests(unittest.TestCase):
         scraper = scraper_module.FirstCryScraper()
         scraper.session.get = Mock(return_value=FakeResponse("<button>Add to cart</button>"))
 
-        details = scraper.get_product_details("https://www.firstcry.com/product/1")
+        details = scraper.get_product_details("https://www.firstcry.com/hot-wheels/test/1/product-detail")
 
         self.assertEqual("in_stock", details["stock_status"])
         self.assertEqual("in_stock_signal", details["stock_reason"])
@@ -159,7 +161,7 @@ class ProductDetailStockTests(unittest.TestCase):
         scraper = scraper_module.FirstCryScraper()
         scraper.session.get = Mock(return_value=FakeResponse("<h1>Verify you are human</h1>"))
 
-        details = scraper.get_product_details("https://www.firstcry.com/product/1")
+        details = scraper.get_product_details("https://www.firstcry.com/hot-wheels/test/1/product-detail")
 
         self.assertEqual("unknown", details["stock_status"])
         self.assertEqual("blocked_or_error_page", details["stock_reason"])
@@ -168,7 +170,7 @@ class ProductDetailStockTests(unittest.TestCase):
         scraper = scraper_module.FirstCryScraper()
         scraper.session.get = Mock(side_effect=RuntimeError("simulated timeout"))
 
-        details = scraper.get_product_details("https://www.firstcry.com/product/1")
+        details = scraper.get_product_details("https://www.firstcry.com/hot-wheels/test/1/product-detail")
 
         self.assertEqual("unknown", details["stock_status"])
         self.assertEqual("request_failed", details["stock_reason"])

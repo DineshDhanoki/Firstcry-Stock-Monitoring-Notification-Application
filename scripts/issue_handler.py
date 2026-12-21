@@ -2,10 +2,20 @@
 
 import os
 import re
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import yaml
 from github import Github
+
+APP_DIRECTORY = Path(__file__).resolve().parents[1] / "hotwheels-monitor"
+sys.path.insert(0, str(APP_DIRECTORY))
+from product_validation import (  # noqa: E402
+    ProductInputError,
+    validate_product,
+    validate_product_reference,
+)
 
 
 CONFIG_PATH = "hotwheels-monitor/config.yaml"
@@ -119,12 +129,55 @@ def next_product_id(products):
     return f"prod{candidate}"
 
 
-def handle_issue_event(repo, issue, issue_title, issue_body):
+def authorized_issue_actor(actor, repository_owner, allowed_actors=""):
+    """Allow the repository owner and an explicit comma-separated allowlist."""
+    actor = (actor or "").strip().lower()
+    owner = (repository_owner or "").strip().lower()
+    allowed = {
+        login.strip().lower()
+        for login in (allowed_actors or "").split(",")
+        if login.strip()
+    }
+    return bool(actor and owner and (actor == owner or actor in allowed))
+
+
+def handle_issue_event(
+    repo,
+    issue,
+    issue_title,
+    issue_body,
+    *,
+    actor,
+    repository_owner,
+    allowed_actors="",
+):
+    if not authorized_issue_actor(actor, repository_owner, allowed_actors):
+        issue.create_comment(
+            "⛔ This command was not run because only the repository owner or an "
+            "explicitly allowlisted maintainer may change or view the watchlist."
+        )
+        return "unauthorized"
+
     try:
         command = parse_issue_command(issue_title, issue_body)
     except CommandValidationError as error:
         issue.create_comment(f"⚠️ I could not process this command: {error}\n\n{command_help()}")
         return "invalid"
+
+    if command.action == "add":
+        try:
+            validated = validate_product(command.title, command.url, command.pincode)
+            command = IssueCommand("add", validated.title, validated.url, validated.pincode)
+        except ProductInputError as error:
+            issue.create_comment(f"⚠️ I could not process this command: {error}")
+            return "invalid"
+    elif command.action == "remove":
+        try:
+            url, pincode = validate_product_reference(command.url, command.pincode)
+            command = IssueCommand("remove", url=url, pincode=pincode)
+        except ProductInputError as error:
+            issue.create_comment(f"⚠️ I could not process this command: {error}")
+            return "invalid"
 
     config, sha = load_repository_config(repo)
     products = config["products"]
@@ -199,6 +252,8 @@ def handle_issue():
         "GITHUB_REPOSITORY",
         "ISSUE_NUMBER",
         "GITHUB_TOKEN",
+        "ISSUE_ACTOR",
+        "REPOSITORY_OWNER",
     )
     missing = [name for name in required_environment if name not in os.environ]
     if missing:
@@ -212,6 +267,9 @@ def handle_issue():
         issue,
         os.environ["ISSUE_TITLE"],
         os.environ["ISSUE_BODY"],
+        actor=os.environ["ISSUE_ACTOR"],
+        repository_owner=os.environ["REPOSITORY_OWNER"],
+        allowed_actors=os.getenv("ISSUE_COMMAND_ALLOWED_ACTORS", ""),
     )
 
 
