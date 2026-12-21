@@ -8,6 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 import time
 import logging
+from urllib.parse import urljoin
 from dataclasses import dataclass, field
 from enum import Enum
 from stock_status import (
@@ -16,6 +17,13 @@ from stock_status import (
     classify_stock_text,
     stock_emoji,
     stock_label,
+)
+from product_validation import (
+    ProductInputError,
+    normalize_title,
+    safe_firstcry_get,
+    validate_firstcry_url,
+    validate_pincode,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -58,7 +66,8 @@ class FirstCryScraper:
         
         try:
             # Set pincode cookie
-            self.session.cookies.set('FC_PINCODE', str(pincode))
+            pincode = validate_pincode(pincode)
+            self.session.cookies.set('FC_PINCODE', pincode)
             
             # Use the actual HotWheels category page
             base_url = f"{self.hotwheels_url}?sort=popularity&q=ard-hotwheels&ref2=q_ard_hotwheels&asid=53241"
@@ -73,7 +82,9 @@ class FirstCryScraper:
                     url = f"{base_url}&page={page}"
                 
                 try:
-                    response = self.session.get(url, timeout=15)
+                    response = safe_firstcry_get(
+                        self.session, url, require_product=False, timeout=15
+                    )
                     response.raise_for_status()
                     
                     soup = BeautifulSoup(response.text, 'html.parser')
@@ -110,10 +121,20 @@ class FirstCryScraper:
                         if hotwheels_links:
                             logging.info(f"Found {len(hotwheels_links)} HotWheels product links")
                             for i, link in enumerate(hotwheels_links[:20]):  # Limit to 20
+                                try:
+                                    product_url = validate_firstcry_url(
+                                        urljoin(self.base_url, link.get('href', ''))
+                                    )
+                                    title = normalize_title(
+                                        link.get_text(strip=True)
+                                        or f"Hot Wheels Product {i+1}"
+                                    )
+                                except ProductInputError:
+                                    continue
                                 product = {
                                     'id': f"link_{i}",
-                                    'title': link.get_text(strip=True) or f"Hot Wheels Product {i+1}",
-                                    'url': self.base_url + link.get('href', '') if not link.get('href', '').startswith('http') else link.get('href', ''),
+                                    'title': title,
+                                    'url': product_url,
                                     'price': "Price not available",
                                     'stock_status': StockStatus.UNKNOWN.value,
                                     'image_url': ''
@@ -196,6 +217,8 @@ class FirstCryScraper:
                     product_url = self.base_url + '/' + product_url
             else:
                 product_url = "#"
+            product_url = validate_firstcry_url(product_url)
+            title = normalize_title(title)
             
             # Product ID from URL
             product_id = product_url.split('/')[-1] if '/' in product_url else f"prod_{hash(title)}"
@@ -270,8 +293,9 @@ class FirstCryScraper:
     def get_product_details(self, product_url, pincode="400001"):
         """Get detailed information about a specific product"""
         try:
-            self.session.cookies.set('FC_PINCODE', str(pincode))
-            response = self.session.get(product_url, timeout=15)
+            pincode = validate_pincode(pincode)
+            self.session.cookies.set('FC_PINCODE', pincode)
+            response = safe_firstcry_get(self.session, product_url, timeout=15)
             response.raise_for_status()
             
             soup = BeautifulSoup(response.text, 'html.parser')

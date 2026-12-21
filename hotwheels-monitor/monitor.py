@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
 from state_store import create_state_store
+from product_validation import ProductInputError, safe_firstcry_get, validate_product
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -95,8 +96,12 @@ def send_whatsapp(cfg, message):
 # ---------- Scraper ----------
 def fetch_html(url, pincode):
     try:
-        cookies = {"FC_PINCODE": str(pincode)}
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, cookies=cookies, timeout=15)
+        validated = validate_product("Watchlist product", url, pincode)
+        cookies = {"FC_PINCODE": validated.pincode}
+        r = safe_firstcry_get(
+            requests, validated.url, headers={"User-Agent": "Mozilla/5.0"},
+            cookies=cookies, timeout=15,
+        )
         r.raise_for_status()
         return r.text
     except Exception as e:
@@ -375,10 +380,20 @@ def menu():
             title = input("Enter product title: ").strip()
             url = input("Enter product URL: ").strip()
             pincode = input("Enter pincode: ").strip()
+            try:
+                product = validate_product(title, url, pincode)
+            except ProductInputError as error:
+                print(f"Invalid product: {error}")
+                continue
             pid = f"prod{len(cfg['products'])+1}"
-            cfg["products"].append({"id": pid, "title": title, "url": url, "pincode": pincode})
+            cfg["products"].append({
+                "id": pid,
+                "title": product.title,
+                "url": product.url,
+                "pincode": product.pincode,
+            })
             save_yaml(cfg)
-            print(f"✅ Added {title} [{pincode}]")
+            print(f"✅ Added {product.title} [{product.pincode}]")
         elif choice == "2":
             for i, p in enumerate(cfg["products"], 1):
                 print(f"{i}. {p['title']} [{p['pincode']}]")

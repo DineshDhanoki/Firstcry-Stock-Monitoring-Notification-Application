@@ -219,7 +219,7 @@ class TelegramAuthorizationTests(unittest.TestCase):
         bot.watchlist_limit = 1
         bot.user_states["101_pincode"] = "400001"
         bot.products_cache["products_400001"] = [
-            {"title": "New", "url": "https://www.firstcry.com/new", "price": "100"}
+            {"title": "New", "url": "https://www.firstcry.com/hot-wheels/new/1/product-detail", "price": "100"}
         ]
         bot.load_config = Mock(
             return_value={

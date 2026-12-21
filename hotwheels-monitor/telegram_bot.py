@@ -14,6 +14,7 @@ from telegram.ext import Application, CommandHandler, CallbackQueryHandler, Mess
 from dotenv import load_dotenv
 from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
 from stock_status import stock_emoji, stock_label
+from product_validation import ProductInputError, validate_pincode, validate_product
 import yaml
 
 # Load environment variables
@@ -353,6 +354,12 @@ Choose an option below:
             return
         
         product = products[product_idx]
+        try:
+            validated = validate_product(product.get('title'), product.get('url'), pincode)
+        except ProductInputError as error:
+            logging.warning("Rejected unsafe catalog product: %s", error)
+            await query.answer(f"❌ Cannot add product: {error}", show_alert=True)
+            return
         
         # Get detailed stock status
         details = self.scraper.get_product_details(product['url'], pincode)
@@ -389,12 +396,22 @@ Choose an option below:
             return
         
         product = products[product_idx]
+        try:
+            validated = validate_product(product.get('title'), product.get('url'), pincode)
+        except ProductInputError as error:
+            logging.warning("Rejected unsafe catalog product: %s", error)
+            await query.answer(f"❌ Cannot add product: {error}", show_alert=True)
+            return
         
         # Load current config
         config = self.load_config()
         
         # Check if product already exists
-        existing = any(p['url'] == product['url'] and p.get('pincode') == pincode for p in config['products'])
+        existing = any(
+            p.get('url') == validated.url
+            and str(p.get('pincode')) == validated.pincode
+            for p in config['products']
+        )
         
         if existing:
             await query.answer("❌ Product already in watchlist!")
@@ -410,9 +427,9 @@ Choose an option below:
         # Add to watchlist
         new_product = {
             'id': f"prod{len(config['products']) + 1}",
-            'title': product['title'],
-            'url': product['url'],
-            'pincode': pincode
+            'title': validated.title,
+            'url': validated.url,
+            'pincode': validated.pincode
         }
         
         config['products'].append(new_product)
@@ -475,7 +492,11 @@ Choose an option below:
         text = update.message.text.strip()
         
         if self.user_states.get(user_id) == "waiting_pincode":
-            if text.isdigit() and len(text) == 6:
+            try:
+                pincode = validate_pincode(text)
+            except ProductInputError:
+                pincode = None
+            if pincode:
                 # Create a mock query object for show_hotwheels_list
                 class MockQuery:
                     def __init__(self, message):
@@ -486,7 +507,7 @@ Choose an option below:
                         await self.message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
                 
                 mock_query = MockQuery(update.message)
-                await self.show_hotwheels_list(mock_query, text)
+                await self.show_hotwheels_list(mock_query, pincode)
                 self.user_states[user_id] = None
             else:
                 await update.message.reply_text(

@@ -41,6 +41,18 @@ handler.yaml.safe_dump = lambda value, sort_keys=False: json.dumps(
     value, indent=2, sort_keys=sort_keys
 )
 
+_secure_handle_issue_event = handler.handle_issue_event
+
+
+def authorized_handle_issue_event(repo, issue, issue_title, issue_body):
+    return _secure_handle_issue_event(
+        repo, issue, issue_title, issue_body,
+        actor="owner", repository_owner="owner",
+    )
+
+
+handler.handle_issue_event = authorized_handle_issue_event
+
 
 ADD_BODY = (
     "Title: Hot Wheels Test Car\n"
@@ -127,6 +139,51 @@ class IssueCommandParserTests(unittest.TestCase):
 
 
 class IssueCommandIntegrationTests(unittest.TestCase):
+    def test_unauthorized_actor_cannot_read_or_write_watchlist(self):
+        repository = FakeRepository()
+        issue = FakeIssue()
+
+        result = _secure_handle_issue_event(
+            repository,
+            issue,
+            "List products",
+            "",
+            actor="stranger",
+            repository_owner="owner",
+        )
+
+        self.assertEqual("unauthorized", result)
+        self.assertEqual([], repository.requested_paths)
+        self.assertEqual([], repository.updates)
+        self.assertIn("not run", issue.comments[-1])
+
+    def test_explicit_maintainer_allowlist_is_honored(self):
+        repository = FakeRepository()
+        issue = FakeIssue()
+
+        result = _secure_handle_issue_event(
+            repository,
+            issue,
+            "List products",
+            "",
+            actor="Maintainer",
+            repository_owner="owner",
+            allowed_actors="helper, maintainer",
+        )
+
+        self.assertEqual("listed", result)
+
+    def test_unsafe_url_is_rejected_before_repository_read(self):
+        repository = FakeRepository()
+        issue = FakeIssue()
+        body = "Title: Unsafe\nURL: http://127.0.0.1/admin\nPincode: 400001"
+
+        result = handler.handle_issue_event(repository, issue, "Add product", body)
+
+        self.assertEqual("invalid", result)
+        self.assertEqual([], repository.requested_paths)
+        self.assertIn("HTTPS", issue.comments[-1])
+
     def test_add_updates_only_the_canonical_nested_config(self):
         repository = FakeRepository()
         issue = FakeIssue()
@@ -233,7 +290,7 @@ class IssueCommandIntegrationTests(unittest.TestCase):
                 repository,
                 missing_issue,
                 "Remove product",
-                "URL: https://www.firstcry.com/missing\nPincode: 400001",
+                "URL: https://www.firstcry.com/hot-wheels/missing/999/product-detail\nPincode: 400001",
             ),
         )
 
