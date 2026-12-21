@@ -266,9 +266,18 @@ use. Never commit this file. The repository ignores real `.env` files.
 
 ### 5. Add real products to `config.yaml`
 
-Edit `hotwheels-monitor/config.yaml` using the format shown in the
-[configuration reference](#configuration-reference). Remove fake, empty, or
-malformed examples before running unattended monitoring.
+The committed `config.yaml` is intentionally empty, so a fresh clone never
+monitors fake products. Copy the non-production template and replace its
+commented placeholders with real values:
+
+```bash
+cp config.example.yaml config.yaml
+python ../scripts/check_config.py config.yaml
+```
+
+The checker reports every invalid row together and performs no network
+requests. See the [configuration reference](#configuration-reference) for the
+accepted fields.
 
 ### 6. Test notifications
 
@@ -302,10 +311,11 @@ for scheduled and manual execution.
 Use GitHub's **Fork** button. A private repository is preferable if your
 watchlist or pincodes should not be public.
 
-### 2. Replace the example watchlist
+### 2. Add your watchlist
 
-Edit `hotwheels-monitor/config.yaml` in your fork and commit real, validated
-FirstCry product URLs and pincodes.
+Edit the intentionally empty `hotwheels-monitor/config.yaml` in your fork and
+commit only real, validated FirstCry product URLs and pincodes. Run
+`python scripts/check_config.py` from the repository root before committing.
 
 ### 3. Add repository secrets
 
@@ -403,6 +413,12 @@ multi-user privacy because the project currently has one shared watchlist.
 ## 🛠️ Configuration reference
 
 The canonical watchlist is `hotwheels-monitor/config.yaml`.
+It is empty in a fresh clone. `hotwheels-monitor/config.example.yaml` is a
+copy-only, non-production template; its placeholder product remains commented
+out so it can never be monitored accidentally.
+
+The following block demonstrates the required shape only. Its placeholder URL
+is not a real product and must not be copied unchanged.
 
 ```yaml
 products:
@@ -425,6 +441,11 @@ Every product needs:
 
 Keep pincodes quoted so YAML treats them as text. Do not place passwords,
 tokens, email credentials, cookies, or payment information in this file.
+Validate changes without contacting FirstCry:
+
+```bash
+python scripts/check_config.py
+```
 
 ### GitHub Issue command parser
 

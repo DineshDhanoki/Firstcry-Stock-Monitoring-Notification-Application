@@ -1,0 +1,16 @@
+# COPY-ONLY EXAMPLE — this file is never monitored automatically.
+#
+# 1. Copy it to config.yaml.
+# 2. Replace every placeholder with a real FirstCry product before uncommenting.
+# 3. Run: python ../scripts/check_config.py config.yaml
+
+products: []
+delay_between_requests: 3
+
+# Example shape (intentionally commented out and non-production):
+# products:
+#   - id: replace-with-a-unique-id
+#     title: Replace with the real product name
+#     url: https://www.firstcry.com/hot-wheels/replace-with-real-product/123456/product-detail
+#     pincode: "400001"
+# delay_between_requests: 3

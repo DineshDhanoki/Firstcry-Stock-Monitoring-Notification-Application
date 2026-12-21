@@ -1,6 +1,7 @@
 import importlib.util
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -18,6 +19,7 @@ from stock_status import (  # noqa: E402
     stock_emoji,
     stock_label,
 )
+from config_validation import ConfigValidationError  # noqa: E402
 
 
 class StockClassifierTests(unittest.TestCase):
@@ -92,6 +94,22 @@ monitor_module = load_module("monitor_under_test", APP / "monitor.py")
 
 
 class MonitorRequestBoundaryTests(unittest.TestCase):
+    def test_startup_config_load_reports_all_semantic_errors(self):
+        invalid = {
+            "products": [
+                {"id": "one", "title": "One", "url": "", "pincode": "1"},
+                {"id": "two", "title": "Two", "url": "bad", "pincode": "2"},
+            ]
+        }
+        with tempfile.NamedTemporaryFile() as config_file:
+            with patch.object(monitor_module.yaml, "safe_load", return_value=invalid):
+                with self.assertRaisesRegex(ConfigValidationError, "4 error") as raised:
+                    monitor_module.load_yaml(config_file.name)
+
+        message = str(raised.exception)
+        self.assertIn("products[0].url", message)
+        self.assertIn("products[1].pincode", message)
+
     def test_invalid_config_url_never_reaches_requests(self):
         with patch.object(monitor_module.requests, "get") as request:
             result = monitor_module.fetch_html("http://127.0.0.1/admin", "400001")

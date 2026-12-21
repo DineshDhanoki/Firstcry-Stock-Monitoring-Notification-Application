@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
 from stock_status import stock_emoji, stock_label
 from product_validation import ProductInputError, validate_pincode, validate_product
+from config_validation import ConfigValidationError, validate_config
 import yaml
 
 # Load environment variables
@@ -94,11 +95,12 @@ class HotWheelsBot:
         """Load configuration from YAML file"""
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return yaml.safe_load(f)
+                return validate_config(yaml.safe_load(f))
         return {"products": [], "delay_between_requests": 3}
     
     def save_config(self, config):
         """Save configuration to YAML file"""
+        validate_config(config)
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             yaml.safe_dump(config, f, sort_keys=False)
     
@@ -531,6 +533,11 @@ Choose an option below:
                 "TELEGRAM_OWNER_ID is required and must be a positive Telegram user ID; "
                 "refusing to start an unauthenticated bot"
             )
+            return
+        try:
+            self.load_config()
+        except ConfigValidationError as error:
+            logging.error("Invalid configuration; refusing to start bot:\n%s", error)
             return
         
         application = Application.builder().token(self.bot_token).build()
