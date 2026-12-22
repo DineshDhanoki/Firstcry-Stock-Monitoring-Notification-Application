@@ -107,6 +107,17 @@ def configuration_errors(config):
             else:
                 seen_targets[target] = index
 
+        state_version = product.get("state_version", 0)
+        if (
+            isinstance(state_version, bool)
+            or not isinstance(state_version, int)
+            or state_version < 0
+            or state_version > 1_000_000
+        ):
+            errors.append(
+                f"{prefix}.state_version: expected an integer from 0 to 1000000"
+            )
+
     delay = config.get("delay_between_requests", 3)
     if (
         isinstance(delay, bool)

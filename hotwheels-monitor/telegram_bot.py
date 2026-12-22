@@ -8,6 +8,7 @@ import os
 import json
 import logging
 import re
+import secrets
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -18,6 +19,13 @@ from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
 from stock_status import stock_emoji, stock_label
 from product_validation import ProductInputError, validate_pincode, validate_product
 from config_validation import ConfigValidationError, load_config_file, save_config_file
+from state_store import StateStoreError, create_state_store
+from watchlist_identity import (
+    management_token,
+    new_product_id,
+    product_state_key,
+    resolve_management_token,
+)
 
 # Load environment variables
 load_dotenv()
@@ -27,10 +35,11 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 # Configuration
 CONFIG_FILE = "config.yaml"
-STATE_FILE = "bot_state.json"
+STATE_FILE = "state.json"
 DEFAULT_RATE_LIMIT = 30
 DEFAULT_WATCHLIST_LIMIT = 50
 MAX_CALLBACK_INDEX = 10_000
+MUTATION_CONFIRMATION_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,8 @@ class CallbackRoute:
     pincode: str | None = None
     page: int = 0
     product_index: int | None = None
+    token: str | None = None
+    nonce: str | None = None
 
 
 STATIC_CALLBACKS = {
@@ -67,6 +78,13 @@ CALLBACK_PATTERNS = (
             r"(?P<product_index>[0-9]{1,5})$"
         ),
     ),
+    ("manage", re.compile(r"^manage:(?P<token>[0-9a-f]{16})$")),
+    ("remove", re.compile(r"^remove:(?P<token>[0-9a-f]{16})$")),
+    ("pin_edit", re.compile(r"^pin-edit:(?P<token>[0-9a-f]{16})$")),
+    (
+        "remove_confirm",
+        re.compile(r"^remove-confirm:(?P<nonce>[A-Za-z0-9_-]{8,32})$"),
+    ),
 )
 
 
@@ -93,6 +111,8 @@ def parse_callback_data(data):
             pincode=values.get("pincode"),
             page=page,
             product_index=product_index,
+            token=values.get("token"),
+            nonce=values.get("nonce"),
         )
     return None
 
@@ -156,6 +176,7 @@ class HotWheelsBot:
         self.scraper = FirstCryScraper()
         self.products_cache = {}
         self.user_states = {}  # Track user interaction states
+        self.pending_mutations = {}
         
     def load_config(self):
         """Load configuration from YAML file"""
@@ -164,6 +185,39 @@ class HotWheelsBot:
     def save_config(self, config):
         """Save configuration to YAML file"""
         save_config_file(config, CONFIG_FILE)
+
+    def cleanup_monitor_state(self, keys):
+        """Remove exact obsolete monitor keys; reconciliation is the fallback."""
+        keys = set(keys)
+        if not keys:
+            return True
+        try:
+            store = create_state_store(STATE_FILE)
+            state = store.load()
+            changed = False
+            for key in keys:
+                if key in state:
+                    state.pop(key)
+                    changed = True
+            if changed:
+                store.save(state)
+            return True
+        except (StateStoreError, OSError):
+            logging.exception("Could not clean obsolete monitor state keys")
+            return False
+
+    def _load_managed_product(self, token):
+        config = self.load_config()
+        product = resolve_management_token(config.get("products", []), token)
+        return config, product
+
+    def _prune_pending_mutations(self):
+        now = time.monotonic()
+        self.pending_mutations = {
+            nonce: mutation
+            for nonce, mutation in self.pending_mutations.items()
+            if mutation["expires_at"] > now
+        }
     
     def get_main_menu(self):
         """Get main menu keyboard"""
@@ -385,6 +439,18 @@ Choose an option below:
                 page=route.page,
             )
 
+        elif route.kind == "manage":
+            await self.show_managed_product(query, route.token)
+
+        elif route.kind == "remove":
+            await self.confirm_remove_product(query, route.token)
+
+        elif route.kind == "remove_confirm":
+            await self.remove_product(query, route.nonce)
+
+        elif route.kind == "pin_edit":
+            await self.request_pincode_change(query, route.token)
+
     async def recover_callback(self, query, reason):
         """Replace an unusable callback with a safe, actionable menu."""
         await query.answer(reason, show_alert=True)
@@ -414,6 +480,158 @@ Choose an option below:
             text,
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode='Markdown',
+        )
+
+    async def show_managed_product(self, query, token):
+        """Show safe actions for one stable watchlist identity."""
+        self.user_states.pop(query.from_user.id, None)
+        config, product = self._load_managed_product(token)
+        del config
+        if product is None:
+            await self.recover_callback(
+                query, "That watchlist item no longer exists or is ambiguous."
+            )
+            return
+        await query.answer()
+        text = (
+            "⚙️ **Manage watchlist item**\n\n"
+            f"🚗 {product['title']}\n"
+            f"📍 Pincode: {product['pincode']}\n"
+            f"🔗 {product['url']}\n\n"
+            "Choose the change you want to make."
+        )
+        keyboard = [
+            [InlineKeyboardButton(
+                "📍 Change pincode", callback_data=f"pin-edit:{token}"
+            )],
+            [InlineKeyboardButton(
+                "🗑️ Remove from watchlist", callback_data=f"remove:{token}"
+            )],
+            [InlineKeyboardButton("🔙 Back to Watchlist", callback_data="watchlist")],
+        ]
+        await query.edit_message_text(
+            text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown"
+        )
+
+    async def confirm_remove_product(self, query, token):
+        """Require a short-lived, item-bound confirmation before deletion."""
+        config, product = self._load_managed_product(token)
+        del config
+        if product is None:
+            await self.recover_callback(query, "That watchlist item no longer exists.")
+            return
+        self._prune_pending_mutations()
+        nonce = secrets.token_urlsafe(9)
+        self.pending_mutations[nonce] = {
+            "owner_id": query.from_user.id,
+            "product_id": product["id"],
+            "state_key": product_state_key(product),
+            "snapshot": (
+                product["id"],
+                product.get("url"),
+                str(product.get("pincode")),
+                product.get("state_version", 0),
+            ),
+            "expires_at": time.monotonic() + MUTATION_CONFIRMATION_SECONDS,
+            "completed": False,
+        }
+        await query.answer()
+        keyboard = [
+            [InlineKeyboardButton(
+                "✅ Yes, remove it", callback_data=f"remove-confirm:{nonce}"
+            )],
+            [InlineKeyboardButton("Cancel", callback_data=f"manage:{token}")],
+        ]
+        await query.edit_message_text(
+            "🗑️ **Confirm removal**\n\n"
+            f"Remove **{product['title']}** for pincode **{product['pincode']}**?\n\n"
+            "Monitoring for this exact item will stop. This action cannot be undone.",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown",
+        )
+
+    async def remove_product(self, query, nonce):
+        """Apply an authorized confirmed removal exactly once."""
+        self._prune_pending_mutations()
+        mutation = self.pending_mutations.get(nonce)
+        if mutation is None or mutation["owner_id"] != query.from_user.id:
+            await self.recover_callback(
+                query, "That removal confirmation expired or is no longer valid."
+            )
+            return
+
+        if mutation["completed"]:
+            await query.answer("This item was already removed.", show_alert=True)
+            await self.show_watchlist(query)
+            return
+
+        config = self.load_config()
+        products = config.get("products", [])
+        current = next(
+            (
+                product
+                for product in products
+                if product.get("id") == mutation["product_id"]
+            ),
+            None,
+        )
+        if current is not None:
+            current_snapshot = (
+                current["id"],
+                current.get("url"),
+                str(current.get("pincode")),
+                current.get("state_version", 0),
+            )
+            if current_snapshot != mutation["snapshot"]:
+                await self.recover_callback(
+                    query,
+                    "That item changed after this confirmation was created. Review it again.",
+                )
+                return
+        remaining = [
+            product for product in products
+            if product.get("id") != mutation["product_id"]
+        ]
+        if len(remaining) == len(products):
+            mutation["completed"] = True
+            await query.answer("This item was already removed.", show_alert=True)
+            await self.show_watchlist(query)
+            return
+
+        config["products"] = remaining
+        self.save_config(config)
+        mutation["completed"] = True
+        cleaned = self.cleanup_monitor_state({mutation["state_key"]})
+        await query.answer("✅ Removed from watchlist.")
+        await self.show_watchlist(query)
+        if not cleaned:
+            logging.warning(
+                "Removal succeeded; deferred state cleanup for product_id=%s",
+                mutation["product_id"],
+            )
+
+    async def request_pincode_change(self, query, token):
+        """Begin a pincode update bound to a stable product identity."""
+        config, product = self._load_managed_product(token)
+        del config
+        if product is None:
+            await self.recover_callback(query, "That watchlist item no longer exists.")
+            return
+        self.user_states[query.from_user.id] = {
+            "action": "change_pincode",
+            "product_id": product["id"],
+            "old_state_key": product_state_key(product),
+        }
+        await query.answer()
+        await query.edit_message_text(
+            "📍 **Change delivery pincode**\n\n"
+            f"Current pincode: **{product['pincode']}**\n"
+            "Send the new 6-digit pincode as a message.\n\n"
+            "The item will keep the same identity, but its old alert history will be reset.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("Cancel", callback_data=f"manage:{token}")
+            ]]),
+            parse_mode="Markdown",
         )
     
     async def show_hotwheels_list(self, query, pincode, page=0, acknowledge=False):
@@ -583,7 +801,7 @@ Choose an option below:
         
         # Add to watchlist
         new_product = {
-            'id': f"prod{len(config['products']) + 1}",
+            'id': new_product_id(),
             'title': validated.title,
             'url': validated.url,
             'pincode': validated.pincode
@@ -601,6 +819,7 @@ Choose an option below:
     
     async def show_watchlist(self, query):
         """Show user's watchlist"""
+        self.user_states.pop(query.from_user.id, None)
         config = self.load_config()
         products = config.get('products', [])
         
@@ -609,15 +828,22 @@ Choose an option below:
             keyboard = [[InlineKeyboardButton("🔍 Browse HotWheels", callback_data="browse")]]
         else:
             text = f"📋 **Your Watchlist ({len(products)} products)**\n\n"
+            keyboard = []
             for i, product in enumerate(products, 1):
                 text += f"{i}. {product['title']}\n"
                 text += f"   📍 Pincode: {product.get('pincode', 'N/A')}\n"
                 text += f"   🔗 {product['url']}\n\n"
+                token = management_token(product.get("id"))
+                if token:
+                    keyboard.append([InlineKeyboardButton(
+                        f"⚙️ Manage {i}: {product['title'][:24]}",
+                        callback_data=f"manage:{token}",
+                    )])
             
-            keyboard = [
+            keyboard.extend([
                 [InlineKeyboardButton("🔍 Browse More", callback_data="browse")],
                 [InlineKeyboardButton("🧪 Test Monitor", callback_data="test")]
-            ]
+            ])
         
         keyboard.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")])
         
@@ -650,7 +876,8 @@ Choose an option below:
         user_id = update.message.from_user.id
         text = update.message.text.strip()
         
-        if self.user_states.get(user_id) == "waiting_pincode":
+        interaction = self.user_states.get(user_id)
+        if interaction == "waiting_pincode":
             try:
                 pincode = validate_pincode(text)
             except ProductInputError:
@@ -673,6 +900,82 @@ Choose an option below:
                     "❌ **Invalid pincode!**\n\nPlease enter a valid 6-digit pincode.",
                     parse_mode='Markdown'
                 )
+        elif (
+            isinstance(interaction, dict)
+            and interaction.get("action") == "change_pincode"
+        ):
+            try:
+                pincode = validate_pincode(text)
+            except ProductInputError:
+                await update.message.reply_text(
+                    "❌ **Invalid pincode!**\n\nPlease enter a valid 6-digit pincode.",
+                    parse_mode="Markdown",
+                )
+                return
+
+            config = self.load_config()
+            product = next(
+                (
+                    candidate
+                    for candidate in config.get("products", [])
+                    if candidate.get("id") == interaction["product_id"]
+                ),
+                None,
+            )
+            if product is None:
+                self.user_states.pop(user_id, None)
+                await update.message.reply_text(
+                    "⚠️ That watchlist item no longer exists. Open the refreshed watchlist.",
+                    reply_markup=self.get_main_menu(),
+                )
+                return
+
+            if str(product.get("pincode")) == pincode:
+                self.user_states.pop(user_id, None)
+                await update.message.reply_text(
+                    f"ℹ️ The pincode is already **{pincode}**. Nothing was changed.",
+                    reply_markup=self.get_main_menu(),
+                    parse_mode="Markdown",
+                )
+                return
+
+            duplicate = any(
+                candidate.get("id") != product["id"]
+                and candidate.get("url") == product.get("url")
+                and str(candidate.get("pincode")) == pincode
+                for candidate in config.get("products", [])
+            )
+            if duplicate:
+                self.user_states.pop(user_id, None)
+                await update.message.reply_text(
+                    "⚠️ This product is already watched for that pincode. "
+                    "No duplicate was created.",
+                    reply_markup=self.get_main_menu(),
+                )
+                return
+
+            updated_product = dict(product)
+            updated_product["pincode"] = pincode
+            updated_product["state_version"] = product.get("state_version", 0) + 1
+            config["products"] = [
+                updated_product if candidate.get("id") == product["id"] else candidate
+                for candidate in config["products"]
+            ]
+            self.save_config(config)
+            self.user_states.pop(user_id, None)
+            cleaned = self.cleanup_monitor_state({interaction["old_state_key"]})
+            cleanup_note = ""
+            if not cleaned:
+                cleanup_note = (
+                    "\n\nThe old local history will be cleaned automatically on the next monitor run."
+                )
+            await update.message.reply_text(
+                "✅ **Pincode updated**\n\n"
+                f"{updated_product['title']} will now be checked for **{pincode}**. "
+                f"Its alert history was reset.{cleanup_note}",
+                reply_markup=self.get_main_menu(),
+                parse_mode="Markdown",
+            )
         else:
             await update.message.reply_text(
                 "🤖 **HotWheels Monitor Bot**\n\nUse the menu below to get started!",

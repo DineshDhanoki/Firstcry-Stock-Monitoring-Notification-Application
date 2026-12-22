@@ -374,7 +374,17 @@ than silently starting with an empty history and generating repeated alerts.
 ## 🤖 Optional private Telegram bot
 
 The Telegram interface is separate from scheduled stock alerts. It provides a
-menu for browsing, inspecting the watchlist, and testing notifications.
+menu for browsing, inspecting and managing the watchlist, and testing
+notifications. Open **My Watchlist**, choose **Manage** beside an item, and you
+can correct its pincode without deleting and re-adding it or remove it after an
+explicit confirmation.
+
+Management actions are tied to stable product identities rather than list
+positions. Old or double-clicked removal buttons cannot remove a different
+item, repeated confirmations are safe, and changing a pincode starts a fresh
+notification-state generation so history from the old location cannot suppress
+a valid alert. Obsolete state entries are also reconciled on the next monitor
+run.
 
 Add these values to your local `.env`:
 

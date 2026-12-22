@@ -108,6 +108,28 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertTrue(any("duplicates products[0].id" in error for error in errors))
         self.assertTrue(any("duplicates the URL and pincode" in error for error in errors))
 
+    def test_state_version_is_optional_but_strictly_bounded(self):
+        product = {
+            "id": "one",
+            "title": "One",
+            "url": "https://www.firstcry.com/hot-wheels/one/1/product-detail",
+            "pincode": "400001",
+        }
+
+        self.assertEqual([], configuration_errors({"products": [product]}))
+        self.assertEqual(
+            [],
+            configuration_errors(
+                {"products": [{**product, "state_version": 1}]}
+            ),
+        )
+        for invalid in (True, -1, 1_000_001, "1"):
+            with self.subTest(invalid=invalid):
+                errors = configuration_errors(
+                    {"products": [{**product, "state_version": invalid}]}
+                )
+                self.assertTrue(any("state_version" in error for error in errors))
+
     def test_empty_wrong_shape_oversized_and_too_many_products_are_explicit(self):
         with patch(
             "config_validation._load_yaml_with_unique_keys", return_value=None

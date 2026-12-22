@@ -98,6 +98,38 @@ def github_store(repository):
 
 
 class DurableStateTests(unittest.TestCase):
+    def test_monitor_reconciles_removed_and_changed_product_state(self):
+        config = {
+            "products": [
+                {
+                    "id": "active",
+                    "title": "Active product",
+                    "url": "https://www.firstcry.com/hot-wheels/active/1/product-detail",
+                    "pincode": "560001",
+                    "state_version": 1,
+                }
+            ],
+            "delay_between_requests": 0,
+        }
+        state = {
+            "removed_400001": {"stock_status": "in_stock"},
+            "active_400001": {"stock_status": "out_of_stock"},
+            "active_560001_v1": {"stock_status": "out_of_stock"},
+        }
+        with patch.object(monitor, "load_yaml", return_value=config), patch.object(
+            monitor, "load_state", return_value=state
+        ), patch.object(monitor, "save_state") as save_state, patch.object(
+            monitor, "fetch_html", return_value=None
+        ), patch.dict(os.environ, {}, clear=True):
+            monitor.run_monitor()
+
+        self.assertEqual(
+            {"active_560001_v1": {"stock_status": "out_of_stock"}},
+            state,
+        )
+        save_state.assert_any_call(state)
+        self.assertGreaterEqual(save_state.call_count, 1)
+
     def test_state_survives_independent_runner_instances(self):
         repository = FakeGitHubRepository()
         first_runner = github_store(repository)
