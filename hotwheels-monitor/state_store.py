@@ -7,19 +7,22 @@ whose state file is updated with optimistic compare-and-swap semantics.
 import base64
 import copy
 import json
+import logging
 import os
-import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+from atomic_file import atomic_write_bytes, backup_path
+
 
 SCHEMA_VERSION = 1
 DEFAULT_STATE_BRANCH = "monitor-state"
 DEFAULT_STATE_PATH = "state/v1.json"
 MAX_STATE_BYTES = 1_000_000
+MAX_STATE_ENTRIES = 5_000
 
 
 class StateStoreError(RuntimeError):
@@ -33,10 +36,65 @@ class StateConflictError(StateStoreError):
 def validate_state(state):
     if not isinstance(state, dict):
         raise StateStoreError("Monitor state must be a JSON object")
+    if len(state) > MAX_STATE_ENTRIES:
+        raise StateStoreError(
+            f"Monitor state exceeds the {MAX_STATE_ENTRIES}-entry safety limit"
+        )
     for key, value in state.items():
-        if not isinstance(key, str) or not isinstance(value, dict):
+        if (
+            not isinstance(key, str)
+            or not key
+            or len(key) > 256
+            or not isinstance(value, dict)
+        ):
             raise StateStoreError("Monitor state entries must map string keys to objects")
+        if "in_stock" in value and not isinstance(value["in_stock"], bool):
+            raise StateStoreError(f"Monitor state entry {key!r} has invalid in_stock")
+        if "stock_status" in value and value["stock_status"] not in {
+            "in_stock",
+            "out_of_stock",
+            "unknown",
+        }:
+            raise StateStoreError(f"Monitor state entry {key!r} has invalid stock_status")
+        delivery = value.get("delivery", {})
+        if not isinstance(delivery, dict):
+            raise StateStoreError(f"Monitor state entry {key!r} has invalid delivery")
+        for channel, record in delivery.items():
+            if not isinstance(channel, str) or not isinstance(record, dict):
+                raise StateStoreError(
+                    f"Monitor state entry {key!r} has invalid delivery record"
+                )
+            if "delivered" in record and not isinstance(record["delivered"], bool):
+                raise StateStoreError(
+                    f"Monitor state entry {key!r} has invalid delivered flag"
+                )
+            attempts = record.get("attempts", 0)
+            if isinstance(attempts, bool) or not isinstance(attempts, int) or attempts < 0:
+                raise StateStoreError(
+                    f"Monitor state entry {key!r} has invalid attempt count"
+                )
+    try:
+        json.dumps(state, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise StateStoreError("Monitor state must contain JSON-safe values") from error
     return state
+
+
+def _decode_json(raw, context):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise StateStoreError(f"{context} contains duplicate key {key!r}")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
+    except StateStoreError:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise StateStoreError(f"{context} is not valid UTF-8 JSON") from error
 
 
 def encode_envelope(state, generation, now=None):
@@ -58,56 +116,126 @@ def decode_envelope(raw):
     if len(raw) > MAX_STATE_BYTES:
         raise StateStoreError("Remote monitor state exceeds the 1 MB safety limit")
     try:
-        envelope = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise StateStoreError("Remote monitor state is not valid UTF-8 JSON") from error
+        envelope = _decode_json(raw, "Monitor state")
+    except StateStoreError:
+        raise
     if not isinstance(envelope, dict):
         raise StateStoreError("Remote monitor state envelope must be an object")
-    if envelope.get("schema_version") != SCHEMA_VERSION:
+    if (
+        type(envelope.get("schema_version")) is not int
+        or envelope.get("schema_version") != SCHEMA_VERSION
+    ):
         raise StateStoreError(
             f"Unsupported monitor state schema: {envelope.get('schema_version')!r}"
         )
     generation = envelope.get("generation")
-    if not isinstance(generation, int) or generation < 1:
+    if type(generation) is not int or generation < 1:
         raise StateStoreError("Remote monitor state generation must be a positive integer")
+    updated_at = envelope.get("updated_at")
+    if not isinstance(updated_at, str):
+        raise StateStoreError("Monitor state updated_at must be an ISO timestamp")
+    try:
+        datetime.fromisoformat(updated_at)
+    except ValueError as error:
+        raise StateStoreError("Monitor state updated_at must be an ISO timestamp") from error
     return validate_state(envelope.get("state")), generation
 
 
 class LocalStateStore:
-    """Atomic local JSON state used outside hosted automation."""
+    """Versioned local state with automatic last-known-good recovery."""
 
     def __init__(self, path):
         self.path = Path(path)
+        self.backup = backup_path(self.path)
+        self.generation = 0
+        self.recovered_from_backup = False
+        self.migrated_legacy_state = False
+        self._loaded = False
+
+    def _decode_local(self, raw, source):
+        if len(raw) > MAX_STATE_BYTES:
+            raise StateStoreError(
+                f"Local monitor state at {source} exceeds the 1 MB safety limit"
+            )
+        document = _decode_json(raw, f"Local monitor state at {source}")
+        if (
+            isinstance(document, dict)
+            and "schema_version" in document
+            and "generation" in document
+            and "state" in document
+        ):
+            state, generation = decode_envelope(raw)
+            return state, generation, False
+        return validate_state(document), 0, True
+
+    def _read_path(self, path):
+        try:
+            if path.stat().st_size > MAX_STATE_BYTES:
+                raise StateStoreError(
+                    f"Local monitor state at {path} exceeds the 1 MB safety limit"
+                )
+            raw = path.read_bytes()
+        except StateStoreError:
+            raise
+        except OSError as error:
+            raise StateStoreError(f"Cannot read local state at {path}") from error
+        return self._decode_local(raw, path)
 
     def load(self):
-        if not self.path.exists():
+        self.generation = 0
+        self.recovered_from_backup = False
+        self.migrated_legacy_state = False
+        primary_error = None
+        if self.path.exists():
+            try:
+                state, generation, migrated = self._read_path(self.path)
+            except StateStoreError as error:
+                primary_error = error
+            else:
+                self.generation = generation
+                self.migrated_legacy_state = migrated
+                self._loaded = True
+                return state
+        elif not self.backup.exists():
+            self._loaded = True
             return {}
-        try:
-            with self.path.open("r", encoding="utf-8") as handle:
-                return validate_state(json.load(handle))
-        except (OSError, json.JSONDecodeError) as error:
-            raise StateStoreError(f"Cannot read local state at {self.path}") from error
+
+        if self.backup.exists():
+            try:
+                state, generation, migrated = self._read_path(self.backup)
+            except StateStoreError as backup_error:
+                raise StateStoreError(
+                    f"Local state and recovery backup are unusable: "
+                    f"primary={primary_error or 'missing'}; backup={backup_error}"
+                ) from backup_error
+            self.generation = generation
+            self.migrated_legacy_state = migrated
+            self.recovered_from_backup = True
+            self._loaded = True
+            logging.warning(
+                "Recovered monitor state from %s; preserving it to prevent duplicate alerts",
+                self.backup,
+            )
+            return state
+
+        raise StateStoreError(
+            f"Local state is corrupt and no recovery backup exists: {primary_error}"
+        ) from primary_error
 
     def save(self, state):
+        if not self._loaded:
+            raise StateStoreError("Local state must be loaded before it is saved")
         validate_state(state)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(
-            prefix=f".{self.path.name}.",
-            suffix=".tmp",
-            dir=self.path.parent,
+        next_generation = self.generation + 1
+        encoded = encode_envelope(state, next_generation)
+        atomic_write_bytes(
+            self.path,
+            encoded,
+            preserve_previous=not self.recovered_from_backup,
         )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(state, handle, indent=2)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-        except Exception:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
-            raise
+        self.generation = next_generation
+        self.recovered_from_backup = False
+        self.migrated_legacy_state = False
 
 
 class GitHubStateStore:

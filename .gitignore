@@ -29,6 +29,9 @@ htmlcov/
 # Runtime state and logs
 state.json
 bot_state.json
+state.json.bak
+bot_state.json.bak
+hotwheels-monitor/config.yaml.bak
 *.log
 logs/
 

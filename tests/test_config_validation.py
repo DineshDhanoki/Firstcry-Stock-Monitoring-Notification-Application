@@ -12,8 +12,12 @@ APP = ROOT / "hotwheels-monitor"
 sys.path.insert(0, str(APP))
 
 from config_validation import (  # noqa: E402
+    MAX_CONFIG_BYTES,
+    MAX_PRODUCTS,
     ConfigValidationError,
     configuration_errors,
+    migrate_config,
+    parse_config_bytes,
     validate_config,
 )
 
@@ -35,9 +39,12 @@ class ConfigValidationTests(unittest.TestCase):
         text = (APP / "config.yaml").read_text(encoding="utf-8")
         config = {"products": [], "delay_between_requests": 3}
 
-        self.assertEqual("products: []\ndelay_between_requests: 3\n", text)
+        self.assertEqual(
+            "schema_version: 1\nproducts: []\ndelay_between_requests: 3\n",
+            text,
+        )
         self.assertEqual([], config["products"])
-        self.assertIs(config, validate_config(config))
+        self.assertEqual(1, validate_config(config)["schema_version"])
 
     def test_example_product_is_explicitly_commented_and_inactive(self):
         text = (APP / "config.example.yaml").read_text(encoding="utf-8")
@@ -46,7 +53,10 @@ class ConfigValidationTests(unittest.TestCase):
             if line.strip() and not line.lstrip().startswith("#")
         ]
 
-        self.assertEqual(["products: []", "delay_between_requests: 3"], active_lines)
+        self.assertEqual(
+            ["schema_version: 1", "products: []", "delay_between_requests: 3"],
+            active_lines,
+        )
         self.assertIn("COPY-ONLY EXAMPLE", text)
 
     def test_every_bad_row_and_field_is_reported_together(self):
@@ -74,6 +84,44 @@ class ConfigValidationTests(unittest.TestCase):
             validate_config(config)
         self.assertIn("7 error(s)", str(raised.exception))
 
+    def test_legacy_config_migrates_to_version_one_without_mutating_input(self):
+        legacy = {"products": [], "delay_between_requests": 3}
+
+        migrated, changed = migrate_config(legacy)
+
+        self.assertTrue(changed)
+        self.assertNotIn("schema_version", legacy)
+        self.assertEqual(1, migrated["schema_version"])
+
+    def test_duplicate_ids_and_targets_are_rejected(self):
+        url = "https://www.firstcry.com/hot-wheels/test/1/product-detail"
+        config = {
+            "schema_version": 1,
+            "products": [
+                {"id": "same", "title": "One", "url": url, "pincode": "400001"},
+                {"id": "same", "title": "Two", "url": url, "pincode": "400001"},
+            ],
+        }
+
+        errors = configuration_errors(config)
+
+        self.assertTrue(any("duplicates products[0].id" in error for error in errors))
+        self.assertTrue(any("duplicates the URL and pincode" in error for error in errors))
+
+    def test_empty_wrong_shape_oversized_and_too_many_products_are_explicit(self):
+        with patch(
+            "config_validation._load_yaml_with_unique_keys", return_value=None
+        ):
+            with self.assertRaisesRegex(ConfigValidationError, "root"):
+                parse_config_bytes(b"")
+        with self.assertRaisesRegex(ConfigValidationError, "safety limit"):
+            parse_config_bytes(b"x" * (MAX_CONFIG_BYTES + 1))
+        errors = configuration_errors(
+            {"schema_version": 1, "products": [None] * (MAX_PRODUCTS + 1)}
+        )
+        self.assertTrue(any("at most" in error for error in errors))
+        self.assertTrue(any("expected a mapping" in error for error in errors))
+
     def test_check_command_returns_failure_for_all_invalid_rows(self):
         invalid = {
             "products": [
@@ -82,7 +130,15 @@ class ConfigValidationTests(unittest.TestCase):
             ]
         }
         output = io.StringIO()
-        with patch.object(checker, "load_config", return_value=invalid):
+        failure = ConfigValidationError(
+            (
+                "products[0].url: invalid",
+                "products[0].pincode: invalid",
+                "products[1].url: invalid",
+                "products[1].pincode: invalid",
+            )
+        )
+        with patch.object(checker, "load_config_file", side_effect=failure):
             with redirect_stderr(output):
                 result = checker.main(["config.yaml"])
 
@@ -94,6 +150,18 @@ class ConfigValidationTests(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "secret-scan.yml").read_text()
         self.assertIn("python -m pip install PyYAML==6.0.5", workflow)
         self.assertIn("python scripts/check_config.py", workflow)
+
+    def test_check_command_migrate_writes_versioned_config(self):
+        legacy = {"products": [], "delay_between_requests": 3}
+        migrated = {**legacy, "schema_version": 1}
+        with patch.object(
+            checker, "load_config_file", return_value=(migrated, True)
+        ):
+            with patch.object(checker, "save_config_file") as save:
+                result = checker.main(["config.yaml", "--migrate"])
+
+        self.assertEqual(0, result)
+        save.assert_called_once_with(migrated, Path("config.yaml"))
 
 
 if __name__ == "__main__":

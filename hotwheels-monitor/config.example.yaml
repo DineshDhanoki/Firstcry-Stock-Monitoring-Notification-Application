@@ -4,10 +4,12 @@
 # 2. Replace every placeholder with a real FirstCry product before uncommenting.
 # 3. Run: python ../scripts/check_config.py config.yaml
 
+schema_version: 1
 products: []
 delay_between_requests: 3
 
 # Example shape (intentionally commented out and non-production):
+# schema_version: 1
 # products:
 #   - id: replace-with-a-unique-id
 #     title: Replace with the real product name

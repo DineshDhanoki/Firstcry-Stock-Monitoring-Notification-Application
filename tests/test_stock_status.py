@@ -20,6 +20,7 @@ from stock_status import (  # noqa: E402
     stock_label,
 )
 from config_validation import ConfigValidationError  # noqa: E402
+import config_validation  # noqa: E402
 
 
 class StockClassifierTests(unittest.TestCase):
@@ -94,6 +95,12 @@ monitor_module = load_module("monitor_under_test", APP / "monitor.py")
 
 
 class MonitorRequestBoundaryTests(unittest.TestCase):
+    def test_invalid_config_exits_nonzero_before_monitoring(self):
+        error = monitor_module.ConfigValidationError(("products: invalid",))
+        with patch.object(sys, "argv", ["monitor.py", "--ci"]):
+            with patch.object(monitor_module, "run_monitor", side_effect=error):
+                self.assertEqual(2, monitor_module.main())
+
     def test_startup_config_load_reports_all_semantic_errors(self):
         invalid = {
             "products": [
@@ -102,7 +109,9 @@ class MonitorRequestBoundaryTests(unittest.TestCase):
             ]
         }
         with tempfile.NamedTemporaryFile() as config_file:
-            with patch.object(monitor_module.yaml, "safe_load", return_value=invalid):
+            with patch.object(
+                config_validation, "_load_yaml_with_unique_keys", return_value=invalid
+            ):
                 with self.assertRaisesRegex(ConfigValidationError, "4 error") as raised:
                     monitor_module.load_yaml(config_file.name)
 

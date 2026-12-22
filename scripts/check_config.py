@@ -2,7 +2,6 @@
 """Validate a monitor configuration and report all bad rows together."""
 
 import argparse
-import json
 from pathlib import Path
 import sys
 
@@ -11,24 +10,12 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_DIRECTORY = ROOT / "hotwheels-monitor"
 sys.path.insert(0, str(APP_DIRECTORY))
 
-from config_validation import ConfigValidationError, validate_config  # noqa: E402
-
-
-def load_config(path):
-    text = path.read_text(encoding="utf-8")
-    try:
-        import yaml
-    except ImportError:
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as error:
-            raise RuntimeError(
-                "PyYAML is required to check non-JSON YAML files. Install requirements first."
-            ) from error
-    try:
-        return yaml.safe_load(text)
-    except yaml.YAMLError as error:
-        raise RuntimeError(f"YAML syntax error: {error}") from error
+from config_validation import (  # noqa: E402
+    ConfigValidationError,
+    load_config_file,
+    restore_config_backup,
+    save_config_file,
+)
 
 
 def main(argv=None):
@@ -42,12 +29,32 @@ def main(argv=None):
         default=APP_DIRECTORY / "config.yaml",
         help="configuration file to check (default: hotwheels-monitor/config.yaml)",
     )
+    parser.add_argument(
+        "--migrate",
+        action="store_true",
+        help="atomically write the current versioned schema and retain a .bak",
+    )
+    parser.add_argument(
+        "--restore-backup",
+        action="store_true",
+        help="explicitly restore a validated PATH.bak before checking",
+    )
     args = parser.parse_args(argv)
     try:
-        validate_config(load_config(args.path))
-    except (OSError, RuntimeError, ConfigValidationError) as error:
+        if args.restore_backup:
+            restore_config_backup(args.path)
+        config, migrated = load_config_file(args.path, with_metadata=True)
+        if args.migrate:
+            save_config_file(config, args.path)
+            migrated = False
+    except ConfigValidationError as error:
         print(f"❌ {error}", file=sys.stderr)
         return 1
+    if migrated:
+        print(
+            "⚠️ Configuration uses the legacy unversioned schema; "
+            "run again with --migrate to upgrade it atomically."
+        )
     print(f"✅ Configuration is valid: {args.path}")
     return 0
 

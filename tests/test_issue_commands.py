@@ -235,7 +235,7 @@ class IssueCommandIntegrationTests(unittest.TestCase):
                 {
                     "id": "one",
                     "title": "Test",
-                    "url": "https://www.firstcry.com/product",
+                    "url": "https://www.firstcry.com/hot-wheels/test/1/product-detail",
                     "pincode": "400001",
                 }
             ]
