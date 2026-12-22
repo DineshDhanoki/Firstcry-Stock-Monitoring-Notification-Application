@@ -242,7 +242,7 @@ class TelegramCatalogFailureTests(unittest.TestCase):
         final_edit = query.edits[-1]
         self.assertIn("temporarily unavailable", final_edit["text"])
         retry_button = final_edit["reply_markup"].inline_keyboard[0][0]
-        self.assertEqual("pincode_400001", retry_button.callback_data)
+        self.assertEqual("list:400001:0", retry_button.callback_data)
 
     def test_successful_empty_catalog_is_reported_as_empty_not_failure(self):
         bot = telegram_bot_module.HotWheelsBot()

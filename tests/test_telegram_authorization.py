@@ -131,6 +131,151 @@ def make_bot(owner_id=101):
 
 
 class TelegramAuthorizationTests(unittest.TestCase):
+    def test_settings_button_has_a_real_safe_destination(self):
+        bot = make_bot()
+        query = FakeQuery(101, data="settings")
+
+        asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
+
+        self.assertIn("Settings", query.edits[-1]["text"])
+        self.assertIn("private owner-only", query.edits[-1]["text"])
+        callbacks = [
+            button.callback_data
+            for row in query.edits[-1]["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        self.assertEqual(["test", "watchlist", "main_menu"], callbacks)
+
+    def test_product_back_button_restores_same_pincode_and_page(self):
+        bot = make_bot()
+        products = [
+            {
+                "title": f"Product {index}",
+                "url": (
+                    "https://www.firstcry.com/hot-wheels/"
+                    f"product-{index}/{index + 1}/product-detail"
+                ),
+                "price": "100",
+                "stock_status": "unknown",
+            }
+            for index in range(7)
+        ]
+        bot.products_cache["products_560001"] = products
+        bot.scraper.get_product_details = Mock(
+            return_value={"stock_status": "unknown"}
+        )
+        product_query = FakeQuery(101, data="product:560001:1:5")
+
+        asyncio.run(bot.handle_callback(FakeUpdate(query=product_query), None))
+
+        detail_keyboard = product_query.edits[-1]["reply_markup"].inline_keyboard
+        self.assertEqual("list:560001:1", detail_keyboard[1][0].callback_data)
+
+        back_query = FakeQuery(101, data=detail_keyboard[1][0].callback_data)
+        asyncio.run(bot.handle_callback(FakeUpdate(query=back_query), None))
+
+        self.assertIn("Pincode: 560001", back_query.edits[-1]["text"])
+        self.assertIn("Page 2", back_query.edits[-1]["text"])
+
+    def test_unknown_or_old_callback_recovers_with_fresh_menu(self):
+        bot = make_bot()
+        query = FakeQuery(101, data="page_1")
+
+        asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
+
+        self.assertTrue(query.answers[-1]["show_alert"])
+        self.assertIn("outdated", query.answers[-1]["text"])
+        self.assertIn("no longer available", query.edits[-1]["text"])
+        self.assertIsNotNone(query.edits[-1]["reply_markup"])
+
+    def test_expired_product_callback_recovers_instead_of_defaulting(self):
+        bot = make_bot()
+        query = FakeQuery(101, data="product:400001:0:0")
+
+        asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
+
+        self.assertTrue(query.answers[-1]["show_alert"])
+        self.assertIn("no longer in the current catalog", query.answers[-1]["text"])
+        self.assertIn("fresh option", query.edits[-1]["text"])
+
+    def test_every_generated_keyboard_action_has_a_route(self):
+        bot = make_bot()
+        products = [
+            {"title": f"Product {index}", "stock_status": "unknown"}
+            for index in range(7)
+        ]
+        markups = [
+            bot.get_main_menu(),
+            bot.get_pincode_menu(),
+            bot.get_product_list_keyboard(products, page=0, pincode="400001"),
+            bot.get_product_list_keyboard(products, page=1, pincode="400001"),
+        ]
+
+        callbacks = {
+            button.callback_data
+            for markup in markups
+            for row in markup.inline_keyboard
+            for button in row
+        }
+
+        self.assertTrue(callbacks)
+        for callback in callbacks:
+            with self.subTest(callback=callback):
+                self.assertIsNotNone(telegram_bot.parse_callback_data(callback))
+
+        representative_dynamic_actions = {
+            "list:400001:0": "list",
+            "product:400001:0:0": "product",
+            "add:400001:0:0": "add",
+        }
+        for callback, kind in representative_dynamic_actions.items():
+            self.assertEqual(kind, telegram_bot.parse_callback_data(callback).kind)
+
+    def test_dispatcher_handles_every_rendered_action_kind(self):
+        representatives = {
+            "main_menu": "main_menu",
+            "browse": "browse",
+            "custom_pincode": "custom_pincode",
+            "add_product": "add_product",
+            "settings": "settings",
+            "watchlist": "watchlist",
+            "test": "test",
+            "pincode": "pin:400001",
+            "list": "list:400001:0",
+            "product": "product:400001:0:0",
+            "add": "add:400001:0:0",
+        }
+
+        self.assertEqual(
+            set(telegram_bot.STATIC_CALLBACKS) | {"pincode", "list", "product", "add"},
+            set(representatives),
+        )
+
+        for kind, callback in representatives.items():
+            with self.subTest(kind=kind):
+                bot = make_bot()
+                query = FakeQuery(101, data=callback)
+                bot.show_watchlist = AsyncMock()
+                bot.test_notifications = AsyncMock()
+                bot.show_hotwheels_list = AsyncMock()
+                bot.show_product_details = AsyncMock()
+                bot.add_to_watchlist = AsyncMock()
+
+                asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
+
+                if kind == "watchlist":
+                    bot.show_watchlist.assert_awaited_once_with(query)
+                elif kind == "test":
+                    bot.test_notifications.assert_awaited_once_with(query)
+                elif kind in {"pincode", "list"}:
+                    bot.show_hotwheels_list.assert_awaited_once()
+                elif kind == "product":
+                    bot.show_product_details.assert_awaited_once()
+                elif kind == "add":
+                    bot.add_to_watchlist.assert_awaited_once()
+                else:
+                    self.assertEqual(1, len(query.edits))
+
     def test_owner_can_open_menu_in_private_chat(self):
         bot = make_bot()
         message = FakeMessage(101)

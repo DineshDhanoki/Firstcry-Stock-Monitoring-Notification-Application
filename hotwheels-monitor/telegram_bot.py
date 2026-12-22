@@ -7,8 +7,10 @@ Interactive bot with menus and product browsing
 import os
 import json
 import logging
+import re
 import time
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from dotenv import load_dotenv
@@ -28,6 +30,71 @@ CONFIG_FILE = "config.yaml"
 STATE_FILE = "bot_state.json"
 DEFAULT_RATE_LIMIT = 30
 DEFAULT_WATCHLIST_LIMIT = 50
+MAX_CALLBACK_INDEX = 10_000
+
+
+@dataclass(frozen=True)
+class CallbackRoute:
+    kind: str
+    pincode: str | None = None
+    page: int = 0
+    product_index: int | None = None
+
+
+STATIC_CALLBACKS = {
+    "main_menu",
+    "browse",
+    "custom_pincode",
+    "watchlist",
+    "add_product",
+    "settings",
+    "test",
+}
+CALLBACK_PATTERNS = (
+    ("pincode", re.compile(r"^pin:(?P<pincode>[0-9]{6})$")),
+    ("list", re.compile(r"^list:(?P<pincode>[0-9]{6}):(?P<page>[0-9]{1,5})$")),
+    (
+        "product",
+        re.compile(
+            r"^product:(?P<pincode>[0-9]{6}):(?P<page>[0-9]{1,5}):"
+            r"(?P<product_index>[0-9]{1,5})$"
+        ),
+    ),
+    (
+        "add",
+        re.compile(
+            r"^add:(?P<pincode>[0-9]{6}):(?P<page>[0-9]{1,5}):"
+            r"(?P<product_index>[0-9]{1,5})$"
+        ),
+    ),
+)
+
+
+def parse_callback_data(data):
+    """Parse bounded callback data; old/malformed buttons fail closed."""
+    if not isinstance(data, str) or not data or len(data.encode("utf-8")) > 64:
+        return None
+    if data in STATIC_CALLBACKS:
+        return CallbackRoute(data)
+    for kind, pattern in CALLBACK_PATTERNS:
+        match = pattern.fullmatch(data)
+        if not match:
+            continue
+        values = match.groupdict()
+        page = int(values.get("page") or 0)
+        product_index = values.get("product_index")
+        product_index = int(product_index) if product_index is not None else None
+        if page > MAX_CALLBACK_INDEX or (
+            product_index is not None and product_index > MAX_CALLBACK_INDEX
+        ):
+            return None
+        return CallbackRoute(
+            kind,
+            pincode=values.get("pincode"),
+            page=page,
+            product_index=product_index,
+        )
+    return None
 
 
 def positive_int_env(name, default, maximum):
@@ -167,11 +234,11 @@ class HotWheelsBot:
     def get_pincode_menu(self):
         """Get pincode selection menu"""
         keyboard = [
-            [InlineKeyboardButton("400001 (Mumbai)", callback_data="pincode_400001")],
-            [InlineKeyboardButton("110001 (Delhi)", callback_data="pincode_110001")],
-            [InlineKeyboardButton("560001 (Bangalore)", callback_data="pincode_560001")],
-            [InlineKeyboardButton("700001 (Kolkata)", callback_data="pincode_700001")],
-            [InlineKeyboardButton("600001 (Chennai)", callback_data="pincode_600001")],
+            [InlineKeyboardButton("400001 (Mumbai)", callback_data="pin:400001")],
+            [InlineKeyboardButton("110001 (Delhi)", callback_data="pin:110001")],
+            [InlineKeyboardButton("560001 (Bangalore)", callback_data="pin:560001")],
+            [InlineKeyboardButton("700001 (Kolkata)", callback_data="pin:700001")],
+            [InlineKeyboardButton("600001 (Chennai)", callback_data="pin:600001")],
             [InlineKeyboardButton("Custom Pincode", callback_data="custom_pincode")]
         ]
         return InlineKeyboardMarkup(keyboard)
@@ -186,14 +253,21 @@ class HotWheelsBot:
         for i, product in enumerate(products[start_idx:end_idx], start_idx):
             status_emoji = stock_emoji(product.get('stock_status'))
             button_text = f"{status_emoji} {product['title'][:30]}..."
-            keyboard.append([InlineKeyboardButton(button_text, callback_data=f"product_{i}")])
+            keyboard.append([InlineKeyboardButton(
+                button_text,
+                callback_data=f"product:{pincode}:{page}:{i}",
+            )])
         
         # Pagination buttons
         nav_buttons = []
         if page > 0:
-            nav_buttons.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"page_{page-1}"))
+            nav_buttons.append(InlineKeyboardButton(
+                "⬅️ Previous", callback_data=f"list:{pincode}:{page-1}"
+            ))
         if end_idx < len(products):
-            nav_buttons.append(InlineKeyboardButton("Next ➡️", callback_data=f"page_{page+1}"))
+            nav_buttons.append(InlineKeyboardButton(
+                "Next ➡️", callback_data=f"list:{pincode}:{page+1}"
+            ))
         
         if nav_buttons:
             keyboard.append(nav_buttons)
@@ -230,50 +304,64 @@ Choose an option below:
         if not await self.authorize_update(update):
             return
         query = update.callback_query
-        await query.answer()
-        
-        data = query.data
         user_id = query.from_user.id
-        
-        if data == "main_menu":
+        route = parse_callback_data(query.data)
+        if route is None:
+            await self.recover_callback(
+                query,
+                "This button is outdated or invalid. Please choose an option from the refreshed menu.",
+            )
+            return
+
+        if route.kind == "main_menu":
+            await query.answer()
             await query.edit_message_text(
                 "🤖 **HotWheels Monitor Bot**\n\nChoose an option:",
                 reply_markup=self.get_main_menu(),
                 parse_mode='Markdown'
             )
-        
-        elif data == "browse":
+
+        elif route.kind == "browse":
+            await query.answer()
             await query.edit_message_text(
                 "📍 **Select your pincode to browse HotWheels:**",
                 reply_markup=self.get_pincode_menu(),
                 parse_mode='Markdown'
             )
-        
-        elif data.startswith("pincode_"):
-            pincode = data.split("_")[1]
-            await self.show_hotwheels_list(query, pincode)
-        
-        elif data == "custom_pincode":
+
+        elif route.kind == "pincode":
+            await self.show_hotwheels_list(
+                query, route.pincode, page=0, acknowledge=True
+            )
+
+        elif route.kind == "custom_pincode":
+            await query.answer()
             self.user_states[user_id] = "waiting_pincode"
             await query.edit_message_text(
                 "📍 **Enter your pincode:**\n\nSend me a message with your 6-digit pincode.",
                 parse_mode='Markdown'
             )
-        
-        elif data.startswith("page_"):
-            page = int(data.split("_")[1])
-            pincode = self.user_states.get(f"{user_id}_pincode", "400001")
-            await self.show_hotwheels_list(query, pincode, page)
-        
-        elif data.startswith("product_"):
-            product_idx = int(data.split("_")[1])
-            pincode = self.user_states.get(f"{user_id}_pincode", "400001")
-            await self.show_product_details(query, product_idx, pincode)
-        
-        elif data == "watchlist":
+
+        elif route.kind == "list":
+            await self.show_hotwheels_list(
+                query, route.pincode, route.page, acknowledge=True
+            )
+
+        elif route.kind == "product":
+            await self.show_product_details(
+                query,
+                route.product_index,
+                route.pincode,
+                page=route.page,
+                acknowledge=True,
+            )
+
+        elif route.kind == "watchlist":
+            await query.answer()
             await self.show_watchlist(query)
-        
-        elif data == "add_product":
+
+        elif route.kind == "add_product":
+            await query.answer()
             await query.edit_message_text(
                 "➕ **Add Product to Watchlist**\n\nUse the Browse option to find products, then add them to your watchlist!",
                 reply_markup=InlineKeyboardMarkup([[
@@ -281,18 +369,60 @@ Choose an option below:
                 ]]),
                 parse_mode='Markdown'
             )
-        
-        elif data == "test":
+
+        elif route.kind == "settings":
+            await query.answer()
+            await self.show_settings(query)
+
+        elif route.kind == "test":
             await self.test_notifications(query)
-        
-        elif data.startswith("add_to_watchlist_"):
-            product_idx = int(data.split("_")[3])
-            await self.add_to_watchlist(query, product_idx)
+
+        elif route.kind == "add":
+            await self.add_to_watchlist(
+                query,
+                route.product_index,
+                pincode=route.pincode,
+                page=route.page,
+            )
+
+    async def recover_callback(self, query, reason):
+        """Replace an unusable callback with a safe, actionable menu."""
+        await query.answer(reason, show_alert=True)
+        await query.edit_message_text(
+            "⚠️ **That action is no longer available**\n\n"
+            "The catalog or bot menu may have changed. Choose a fresh option below.",
+            reply_markup=self.get_main_menu(),
+            parse_mode='Markdown',
+        )
+
+    async def show_settings(self, query):
+        """Show the settings that are safe to expose in chat."""
+        text = (
+            "⚙️ **Settings**\n\n"
+            f"• Watchlist limit: **{self.watchlist_limit} products**\n"
+            f"• Owner rate limit: **{self.rate_limiter.limit} actions/minute**\n"
+            "• Access: **private owner-only chat**\n\n"
+            "Notification credentials and advanced settings are managed through "
+            "your private environment or GitHub Actions secrets; they are never shown here."
+        )
+        keyboard = [
+            [InlineKeyboardButton("🧪 Test Notifications", callback_data="test")],
+            [InlineKeyboardButton("📋 My Watchlist", callback_data="watchlist")],
+            [InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")],
+        ]
+        await query.edit_message_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode='Markdown',
+        )
     
-    async def show_hotwheels_list(self, query, pincode, page=0):
+    async def show_hotwheels_list(self, query, pincode, page=0, acknowledge=False):
         """Show list of HotWheels products"""
+        if acknowledge:
+            await query.answer()
         user_id = query.from_user.id
         self.user_states[f"{user_id}_pincode"] = pincode
+        self.user_states[f"{user_id}_page"] = page
         
         # Check cache first
         cache_key = f"products_{pincode}"
@@ -306,7 +436,7 @@ Choose an option below:
                     "I couldn't verify the live catalog, so no products were shown or added. "
                     "Please try again shortly.",
                     reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🔄 Retry", callback_data=f"pincode_{pincode}")],
+                        [InlineKeyboardButton("🔄 Retry", callback_data=f"list:{pincode}:0")],
                         [InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")],
                     ]),
                     parse_mode='Markdown'
@@ -324,10 +454,25 @@ Choose an option below:
                 "📭 **No HotWheels products found**\n\n"
                 "The catalog loaded successfully but did not contain matching products for this pincode.",
                 reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("🔄 Retry", callback_data=f"pincode_{pincode}")],
+                    [InlineKeyboardButton("🔄 Retry", callback_data=f"list:{pincode}:0")],
                     [InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")],
                 ]),
                 parse_mode='Markdown'
+            )
+            return
+
+        start_index = page * 5
+        if page < 0 or start_index >= len(products):
+            await query.edit_message_text(
+                "⚠️ **That catalog page is no longer available**\n\n"
+                "The product list may have changed. Start again from the first page.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        "🔄 Open First Page", callback_data=f"list:{pincode}:0"
+                    )],
+                    [InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")],
+                ]),
+                parse_mode='Markdown',
             )
             return
         
@@ -340,13 +485,17 @@ Choose an option below:
             parse_mode='Markdown'
         )
     
-    async def show_product_details(self, query, product_idx, pincode):
+    async def show_product_details(
+        self, query, product_idx, pincode, page=0, acknowledge=False
+    ):
         """Show detailed product information"""
         cache_key = f"products_{pincode}"
         products = self.products_cache.get(cache_key, [])
         
-        if product_idx >= len(products):
-            await query.answer("Product not found!")
+        if product_idx is None or product_idx < 0 or product_idx >= len(products):
+            await self.recover_callback(
+                query, "That product is no longer in the current catalog."
+            )
             return
         
         product = products[product_idx]
@@ -354,8 +503,13 @@ Choose an option below:
             validated = validate_product(product.get('title'), product.get('url'), pincode)
         except ProductInputError as error:
             logging.warning("Rejected unsafe catalog product: %s", error)
-            await query.answer(f"❌ Cannot add product: {error}", show_alert=True)
+            await self.recover_callback(
+                query, f"That catalog product is invalid: {error}"
+            )
             return
+
+        if acknowledge:
+            await query.answer()
         
         # Get detailed stock status
         details = self.scraper.get_product_details(product['url'], pincode)
@@ -370,8 +524,13 @@ Choose an option below:
         text += f"🔗 **URL:** {product['url']}\n\n"
         
         keyboard = [
-            [InlineKeyboardButton("➕ Add to Watchlist", callback_data=f"add_to_watchlist_{product_idx}")],
-            [InlineKeyboardButton("🔙 Back to List", callback_data="browse")]
+            [InlineKeyboardButton(
+                "➕ Add to Watchlist",
+                callback_data=f"add:{pincode}:{page}:{product_idx}",
+            )],
+            [InlineKeyboardButton(
+                "🔙 Back to List", callback_data=f"list:{pincode}:{page}"
+            )]
         ]
         
         await query.edit_message_text(
@@ -380,15 +539,17 @@ Choose an option below:
             parse_mode='Markdown'
         )
     
-    async def add_to_watchlist(self, query, product_idx):
+    async def add_to_watchlist(self, query, product_idx, pincode=None, page=0):
         """Add product to watchlist"""
         user_id = query.from_user.id
-        pincode = self.user_states.get(f"{user_id}_pincode", "400001")
+        pincode = pincode or self.user_states.get(f"{user_id}_pincode", "400001")
         cache_key = f"products_{pincode}"
         products = self.products_cache.get(cache_key, [])
         
-        if product_idx >= len(products):
-            await query.answer("Product not found!")
+        if product_idx is None or product_idx < 0 or product_idx >= len(products):
+            await self.recover_callback(
+                query, "That product is no longer in the current catalog."
+            )
             return
         
         product = products[product_idx]
@@ -434,7 +595,9 @@ Choose an option below:
         await query.answer("✅ Added to watchlist!")
         
         # Show updated product details
-        await self.show_product_details(query, product_idx, pincode)
+        await self.show_product_details(
+            query, product_idx, pincode, page=page, acknowledge=False
+        )
     
     async def show_watchlist(self, query):
         """Show user's watchlist"""

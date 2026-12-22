@@ -395,6 +395,12 @@ python telegram_bot.py
 Open a private chat with the bot you created through BotFather and send
 `/start`.
 
+Catalog buttons carry their pincode and page context, so opening a product and
+choosing **Back to List** returns to the exact page you came from. **Settings**
+shows only safe operational limits—never tokens or credentials. If an old
+message contains an expired button, the bot explains that it is stale and
+offers a fresh recovery menu.
+
 For safety:
 
 - the bot refuses to start without `TELEGRAM_OWNER_ID`;
