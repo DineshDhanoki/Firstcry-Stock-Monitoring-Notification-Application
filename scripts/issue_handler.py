@@ -16,6 +16,7 @@ from product_validation import (  # noqa: E402
     validate_product,
     validate_product_reference,
 )
+from config_validation import validate_config  # noqa: E402
 
 
 CONFIG_PATH = "hotwheels-monitor/config.yaml"
@@ -111,9 +112,7 @@ def load_repository_config(repo):
         config = yaml.safe_load(content.decoded_content.decode("utf-8"))
     except (UnicodeDecodeError, yaml.YAMLError) as error:
         raise RuntimeError(f"Cannot parse `{CONFIG_PATH}` safely") from error
-    if not isinstance(config, dict) or not isinstance(config.get("products"), list):
-        raise RuntimeError(f"`{CONFIG_PATH}` must contain a `products` list")
-    return config, content.sha
+    return validate_config(config), content.sha
 
 
 def serialize_config(config):

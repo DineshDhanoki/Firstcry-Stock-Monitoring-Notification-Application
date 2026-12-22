@@ -15,8 +15,7 @@ from dotenv import load_dotenv
 from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
 from stock_status import stock_emoji, stock_label
 from product_validation import ProductInputError, validate_pincode, validate_product
-from config_validation import ConfigValidationError, validate_config
-import yaml
+from config_validation import ConfigValidationError, load_config_file, save_config_file
 
 # Load environment variables
 load_dotenv()
@@ -93,16 +92,11 @@ class HotWheelsBot:
         
     def load_config(self):
         """Load configuration from YAML file"""
-        if os.path.exists(CONFIG_FILE):
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return validate_config(yaml.safe_load(f))
-        return {"products": [], "delay_between_requests": 3}
+        return load_config_file(CONFIG_FILE)
     
     def save_config(self, config):
         """Save configuration to YAML file"""
-        validate_config(config)
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            yaml.safe_dump(config, f, sort_keys=False)
+        save_config_file(config, CONFIG_FILE)
     
     def get_main_menu(self):
         """Get main menu keyboard"""

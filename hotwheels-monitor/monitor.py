@@ -1,10 +1,14 @@
-import requests, yaml, os, time, logging, sys, argparse
+import requests, os, time, logging, sys, argparse
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
-from state_store import create_state_store
+from state_store import StateStoreError, create_state_store
 from product_validation import ProductInputError, safe_firstcry_get, validate_product
-from config_validation import ConfigValidationError, validate_config
+from config_validation import (
+    ConfigValidationError,
+    load_config_file,
+    save_config_file,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -16,15 +20,10 @@ _state_store = None
 
 # ---------- Helpers ----------
 def load_yaml(path=CONFIG_FILE):
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return validate_config(yaml.safe_load(f))
-    return {"products": [], "delay_between_requests": 3}
+    return load_config_file(path)
 
 def save_yaml(cfg, path=CONFIG_FILE):
-    validate_config(cfg)
-    with open(path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(cfg, f, sort_keys=False)
+    save_config_file(cfg, path)
 
 def load_state():
     global _state_store
@@ -437,7 +436,7 @@ def main():
             run_monitor(test_mode=True)
         else:
             menu()
-    except ConfigValidationError as error:
+    except (ConfigValidationError, StateStoreError) as error:
         logging.error("%s", error)
         return 2
     return 0

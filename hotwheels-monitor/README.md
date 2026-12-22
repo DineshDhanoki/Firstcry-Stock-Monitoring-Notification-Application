@@ -128,9 +128,21 @@ and writes use the last loaded Git blob SHA as an optimistic revision. A stale
 writer fails instead of replacing newer state.
 
 Do not delete or manually edit the state branch. Its commit history is the
-recovery trail. A malformed or unsupported state version stops monitoring
-instead of silently resetting alert history. Local execution continues to use
-the ignored `state.json` file.
+recovery trail. A malformed or unsupported remote state version stops
+monitoring instead of silently resetting alert history.
+
+Local execution stores a versioned envelope in ignored `state.json`. Every
+replacement is written to a same-directory temporary file, flushed with
+`fsync`, and atomically renamed. After the first replacement,
+`state.json.bak` contains the previous validated generation. If the primary is
+truncated or corrupt, the monitor uses that backup and logs the recovery; if
+both copies are invalid, it exits non-zero and sends no notifications. Legacy
+unversioned local state is accepted once and rewritten as schema v1 on save.
+
+Configuration uses the same atomic write mechanism, but never falls back
+silently: invalid `config.yaml` stops startup. Validate or migrate it with
+`python ../scripts/check_config.py [--migrate]`, and explicitly recover a
+validated copy with `python ../scripts/check_config.py --restore-backup`.
 
 This design provides at-least-once notification delivery. It cannot make an
 external provider acknowledgement and a GitHub state commit one atomic
@@ -145,9 +157,9 @@ no second application-local copy. Its strict command formats are documented in
 the [root README](../README.md#-github-issue-command-contract). Invalid input
 receives an actionable comment and cannot modify the watchlist.
 
-The Issue-triggered workflow remains disabled until #10 adds actor
-authorization and canonical FirstCry URL validation. Do not connect the
-write-capable handler to untrusted issue events before that security boundary
+The Issue-triggered workflow authorizes only the repository owner and logins
+explicitly listed in `ISSUE_COMMAND_ALLOWED_ACTORS`; all product data passes
+the same canonical FirstCry validation before the watchlist can change.
 is implemented.
 
 ---
@@ -198,6 +210,7 @@ The template product is commented out intentionally. A valid active entry has
 all four fields:
 
 ```yaml
+schema_version: 1
 products:
   - id: "my-real-product"
     title: "My real Hot Wheels product"

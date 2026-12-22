@@ -421,6 +421,7 @@ The following block demonstrates the required shape only. Its placeholder URL
 is not a real product and must not be copied unchanged.
 
 ```yaml
+schema_version: 1
 products:
   - id: hotwheels-example-1
     title: Hot Wheels Example Car
@@ -430,7 +431,7 @@ products:
 delay_between_requests: 3
 ```
 
-Every product needs:
+The top-level `schema_version` must remain `1`. Every product needs:
 
 | Field | Meaning |
 | --- | --- |
@@ -445,6 +446,20 @@ Validate changes without contacting FirstCry:
 
 ```bash
 python scripts/check_config.py
+```
+
+Older unversioned configuration remains readable and is migrated in memory.
+Persist the current schema with an atomic write and `.bak` recovery copy:
+
+```bash
+python scripts/check_config.py --migrate
+```
+
+If the active file becomes corrupt, monitoring stops instead of guessing. To
+explicitly restore a previously validated backup, run:
+
+```bash
+python scripts/check_config.py --restore-backup
 ```
 
 ### GitHub Issue command parser

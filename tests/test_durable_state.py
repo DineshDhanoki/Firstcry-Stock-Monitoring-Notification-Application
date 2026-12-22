@@ -231,9 +231,132 @@ class DurableStateTests(unittest.TestCase):
             path = Path(directory) / "state.json"
             store = state_store.LocalStateStore(path)
             state = {"product": {"stock_status": "out_of_stock"}}
+            self.assertEqual({}, store.load())
             store.save(state)
             self.assertEqual(state, store.load())
-            self.assertEqual([], list(path.parent.glob("*.tmp")))
+            self.assertEqual([], list(path.parent.glob(".*.tmp")))
+
+    def test_corrupt_local_state_recovers_previous_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            store = state_store.LocalStateStore(path)
+            store.load()
+            previous = {"product": {"stock_status": "out_of_stock"}}
+            store.save(previous)
+            store.save({"product": {"stock_status": "in_stock"}})
+            path.write_text("{truncated", encoding="utf-8")
+
+            recovered = state_store.LocalStateStore(path)
+
+            self.assertEqual(previous, recovered.load())
+            self.assertTrue(recovered.recovered_from_backup)
+
+    def test_corrupt_state_and_backup_stop_instead_of_resetting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text("{broken", encoding="utf-8")
+            path.with_name("state.json.bak").write_text("also broken", encoding="utf-8")
+
+            with self.assertRaisesRegex(
+                state_store.StateStoreError, "state and recovery backup are unusable"
+            ):
+                state_store.LocalStateStore(path).load()
+
+    def test_interrupted_local_write_preserves_readable_primary(self):
+        import atomic_file
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            store = state_store.LocalStateStore(path)
+            store.load()
+            previous = {"product": {"stock_status": "out_of_stock"}}
+            store.save(previous)
+            real_replace = atomic_file.os.replace
+
+            def fail_primary_replace(source, destination):
+                if Path(destination) == path:
+                    raise OSError("simulated interruption")
+                return real_replace(source, destination)
+
+            with patch.object(atomic_file.os, "replace", side_effect=fail_primary_replace):
+                with self.assertRaisesRegex(OSError, "simulated interruption"):
+                    store.save({"product": {"stock_status": "in_stock"}})
+
+            self.assertEqual(previous, state_store.LocalStateStore(path).load())
+            self.assertEqual([], list(path.parent.glob(".*.tmp")))
+
+    def test_legacy_local_state_migrates_to_versioned_envelope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            legacy = {"product": {"stock_status": "out_of_stock"}}
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            store = state_store.LocalStateStore(path)
+
+            self.assertEqual(legacy, store.load())
+            self.assertTrue(store.migrated_legacy_state)
+            store.save(legacy)
+
+            envelope = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(state_store.SCHEMA_VERSION, envelope["schema_version"])
+            self.assertEqual(1, envelope["generation"])
+            self.assertEqual(legacy, envelope["state"])
+
+    def test_duplicate_json_state_keys_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text('{"product": {}, "product": {}}', encoding="utf-8")
+
+            with self.assertRaisesRegex(state_store.StateStoreError, "duplicate key"):
+                state_store.LocalStateStore(path).load()
+
+    def test_backup_recovery_does_not_resend_delivered_alerts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            delivered = {
+                "product_400001": {
+                    "stock_status": "in_stock",
+                    "delivery": {
+                        "telegram": {
+                            "delivered": True,
+                            "attempts": 1,
+                            "next_retry_at": None,
+                        }
+                    },
+                }
+            }
+            writer = state_store.LocalStateStore(path)
+            writer.load()
+            writer.save(delivered)
+            writer.save(delivered)
+            path.write_text("{truncated", encoding="utf-8")
+
+            monitor._state_store = state_store.LocalStateStore(path)
+            monitor.load_yaml = Mock(
+                return_value={
+                    "schema_version": 1,
+                    "products": [
+                        {
+                            "id": "product",
+                            "title": "Test product",
+                            "url": "https://www.firstcry.com/hot-wheels/test/1/product-detail",
+                            "pincode": "400001",
+                        }
+                    ],
+                    "delay_between_requests": 0,
+                }
+            )
+            monitor.fetch_html = Mock(return_value="<button>Add to cart</button>")
+            monitor.send_telegram = Mock(return_value=True)
+            monitor.time.sleep = Mock()
+
+            with patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "token", "TELEGRAM_CHAT_ID": "chat"},
+                clear=True,
+            ):
+                monitor.run_monitor()
+
+            monitor.send_telegram.assert_not_called()
 
     def test_github_backend_requires_hosted_credentials(self):
         with patch.dict(
