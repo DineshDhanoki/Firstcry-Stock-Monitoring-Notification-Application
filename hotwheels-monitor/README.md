@@ -107,6 +107,12 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
    - Send `/start` to see the menu
    - Browse HotWheels products and add to watchlist
    - Test notifications through the bot
+   - Use Settings to view safe limits without exposing credentials
+   - Return from product details to the same pincode and catalog page
+
+   Buttons from an older bot version or expired catalog are handled as stale:
+   the bot shows an explanation and a fresh main menu instead of silently doing
+   nothing.
 
    The current storage model is intentionally **single-owner**. The bot refuses
    to start without `TELEGRAM_OWNER_ID`, rejects every command/callback/message
