@@ -12,7 +12,7 @@
   <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml"><img src="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/actions/workflows/secret-scan.yml/badge.svg" alt="Tests"></a>
   <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/stargazers"><img src="https://img.shields.io/github/stars/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application?style=social" alt="GitHub stars"></a>
   <a href="https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application/issues"><img src="https://img.shields.io/github/issues/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application" alt="Open issues"></a>
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11+"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.11%E2%80%933.13-3776AB?logo=python&amp;logoColor=white" alt="Python 3.11 through 3.13"></a>
 </p>
 
 <p align="center">
@@ -213,7 +213,7 @@ numeric Telegram user ID and rejects other users and group chats.
 
 ### Requirements
 
-- Python 3.11 or newer
+- Python 3.11, 3.12, or 3.13
 - Git
 - A Telegram bot, email account, or Twilio WhatsApp configuration if you want
   notifications
@@ -244,8 +244,12 @@ py -m venv .venv
 ### 3. Install the declared packages
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.txt
 ```
+
+This installs the exact, hash-verified versions recorded in the repository's
+runtime lock. Python 3.14 is not yet supported; CI tests every supported minor
+version so the documented range is an enforced promise rather than a guess.
 
 ### 4. Create your private environment file
 
@@ -549,7 +553,20 @@ they are never fetched.
 
 ## 🧪 Testing the project
 
-From the repository root, run the deterministic regression suite:
+From the repository root, create a development environment with the exact
+locked runtime and audit tools:
+
+```bash
+python -m pip install --require-hashes -r requirements-dev.lock
+```
+
+Prove that every shipped Python entry point has all of its imports available:
+
+```bash
+python scripts/check_runtime_imports.py
+```
+
+Then run the deterministic regression suite:
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py" -v
@@ -581,8 +598,33 @@ Tests use simulated store pages and mocked notification providers. They should
 never send real Telegram, email, WhatsApp, or FirstCry requests. Live checks
 belong in an explicitly manual, secret-gated smoke test.
 
-The hosted pull-request check runs the regression suite and committed-file
-secret scanner automatically.
+The hosted pull-request checks run the regression suite, configuration check,
+committed-file secret scanner, and complete application import check on Python
+3.11, 3.12, and 3.13.
+
+### Dependency policy
+
+`pyproject.toml` is the human-edited source of truth. Runtime requirements and
+development-only audit tooling are separate. Production and automation install
+the generated `requirements.lock`; contributors install
+`requirements-dev.lock`. Both locks contain exact versions and package hashes.
+
+After intentionally changing a dependency range, install
+[uv](https://docs.astral.sh/uv/) and regenerate both locks from the repository
+root:
+
+```bash
+uv pip compile pyproject.toml --universal --python-version 3.11 \
+  --generate-hashes --no-header --output-file requirements.lock
+uv pip compile pyproject.toml --group dev --universal --python-version 3.11 \
+  --generate-hashes --no-header --output-file requirements-dev.lock
+```
+
+Review the resulting version changes and run the full test suite before
+committing them. Dependabot proposes weekly Python and GitHub Actions updates;
+a separate audit runs on dependency pull requests, every Monday, and on manual
+request. Security updates are reviewed like code changes rather than applied
+silently.
 
 ---
 
@@ -598,15 +640,19 @@ secret scanner automatically.
 │   ├── env.example              # Environment variable template
 │   ├── firstcry_scraper.py      # Catalog and product-page scraping
 │   ├── monitor.py               # Monitoring and notification orchestration
-│   ├── requirements.txt         # Application dependencies
+│   ├── requirements.txt         # Compatibility link to the runtime lock
 │   ├── state_store.py           # Local and GitHub-backed state storage
 │   ├── stock_status.py          # Conservative stock classification
 │   ├── telegram_bot.py          # Private owner-only Telegram interface
 │   └── TESTING_GUIDE.md         # Additional testing notes
 ├── scripts/
+│   ├── check_runtime_imports.py # Complete installed-import smoke check
 │   ├── check_secrets.py         # Lightweight repository secret scanner
 │   └── issue_handler.py         # Canonical Issue command parser
 ├── tests/                       # Deterministic regression tests
+├── pyproject.toml               # Runtime/dev dependency declarations
+├── requirements.lock            # Exact hash-locked production environment
+├── requirements-dev.lock        # Exact hash-locked contributor environment
 ├── SECURITY.md                  # Responsible security reporting
 └── README.md                    # You are here
 ```

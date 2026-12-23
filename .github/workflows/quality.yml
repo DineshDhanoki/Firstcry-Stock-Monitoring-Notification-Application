@@ -1,0 +1,73 @@
+name: Dependency and Python compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lock-integrity:
+    name: Dependency locks match manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.10.11"
+
+      - name: Verify runtime lock is current
+        run: |
+          cp requirements.lock "${RUNNER_TEMP}/requirements.lock"
+          uv pip compile pyproject.toml --universal --python-version 3.11 \
+            --generate-hashes --no-header \
+            --output-file "${RUNNER_TEMP}/requirements.lock"
+          diff -u requirements.lock "${RUNNER_TEMP}/requirements.lock"
+
+      - name: Verify development lock is current
+        run: |
+          cp requirements-dev.lock "${RUNNER_TEMP}/requirements-dev.lock"
+          uv pip compile pyproject.toml --group dev --universal --python-version 3.11 \
+            --generate-hashes --no-header \
+            --output-file "${RUNNER_TEMP}/requirements-dev.lock"
+          diff -u requirements-dev.lock "${RUNNER_TEMP}/requirements-dev.lock"
+
+  compatibility:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+
+      - name: Install locked development environment
+        run: python -m pip install --require-hashes -r requirements-dev.lock
+
+      - name: Import every shipped application module
+        run: python scripts/check_runtime_imports.py
+
+      - name: Run regression suite
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Validate configuration
+        run: python scripts/check_config.py hotwheels-monitor/config.yaml
+
+      - name: Scan tracked files for committed secrets
+        run: python scripts/check_secrets.py --tracked
