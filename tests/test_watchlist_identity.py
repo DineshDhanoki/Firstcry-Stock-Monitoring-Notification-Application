@@ -1,6 +1,8 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 APP = Path(__file__).resolve().parents[1] / "hotwheels-monitor"
@@ -43,6 +45,16 @@ class WatchlistIdentityTests(unittest.TestCase):
 
         self.assertEqual(100, len(ids))
         self.assertTrue(all(value.startswith("prod_") for value in ids))
+        self.assertTrue(all(len(value) == 37 for value in ids))
+
+    def test_uuid_collision_is_retried_against_locked_snapshot(self):
+        duplicate = SimpleNamespace(hex="a" * 32)
+        unique = SimpleNamespace(hex="b" * 32)
+
+        with patch("watchlist_identity.uuid.uuid4", side_effect=[duplicate, unique]):
+            generated = new_product_id({f"prod_{duplicate.hex}"})
+
+        self.assertEqual(f"prod_{unique.hex}", generated)
 
 
 if __name__ == "__main__":

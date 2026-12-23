@@ -165,6 +165,18 @@ silently: invalid `config.yaml` stops startup. Validate or migrate it with
 `python ../scripts/check_config.py [--migrate]`, and explicitly recover a
 validated copy with `python ../scripts/check_config.py --restore-backup`.
 
+Telegram and the local CLI now mutate that configuration through a shared
+watchlist transaction store. The complete read-modify-validate-write sequence
+is protected by an in-process and process-level lock, and the final replacement
+remains atomic. New products use full UUID-based IDs checked against the locked
+snapshot, so deleting and re-adding a target cannot reuse its old monitor-state
+key. Existing valid IDs are deliberately preserved to keep their history.
+
+Authorized Issue commands use GitHub's current blob SHA for optimistic
+concurrency. A 409 conflict is reported as a retryable conflict and never
+as a successful update. Manual editor writes do not acquire the local
+application lock; stop local writers before editing `config.yaml` directly.
+
 This design provides at-least-once notification delivery. It cannot make an
 external provider acknowledgement and a GitHub state commit one atomic
 transaction, so a hard termination in that narrow interval may cause a retry.
