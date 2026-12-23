@@ -4,13 +4,16 @@ Telegram Bot Interface for HotWheels Monitor
 Interactive bot with menus and product browsing
 """
 
+import asyncio
+import functools
 import os
-import json
 import logging
 import re
 import secrets
+import threading
 import time
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
@@ -38,8 +41,24 @@ CONFIG_FILE = "config.yaml"
 STATE_FILE = "state.json"
 DEFAULT_RATE_LIMIT = 30
 DEFAULT_WATCHLIST_LIMIT = 50
+DEFAULT_SCRAPE_WORKERS = 2
+DEFAULT_CONCURRENT_UPDATES = 8
+DEFAULT_CATALOG_TIMEOUT = 45
+DEFAULT_DETAILS_TIMEOUT = 20
 MAX_CALLBACK_INDEX = 10_000
 MUTATION_CONFIRMATION_SECONDS = 600
+
+
+class ScrapeBusyError(RuntimeError):
+    """Raised before submission when scrape capacity is already occupied."""
+
+
+class ScrapeTimeoutError(TimeoutError):
+    """Raised when synchronous scraper work exceeds the user-facing deadline."""
+
+
+class BotShuttingDownError(RuntimeError):
+    """Raised when new background work is requested during shutdown."""
 
 
 @dataclass(frozen=True)
@@ -171,12 +190,34 @@ class HotWheelsBot:
         rate_limit = positive_int_env(
             "TELEGRAM_MAX_REQUESTS_PER_MINUTE", DEFAULT_RATE_LIMIT, 120
         )
+        self.scrape_worker_limit = positive_int_env(
+            "TELEGRAM_MAX_CONCURRENT_SCRAPES", DEFAULT_SCRAPE_WORKERS, 8
+        )
+        self.concurrent_update_limit = positive_int_env(
+            "TELEGRAM_MAX_CONCURRENT_UPDATES", DEFAULT_CONCURRENT_UPDATES, 32
+        )
+        self.catalog_timeout = positive_int_env(
+            "TELEGRAM_CATALOG_TIMEOUT_SECONDS", DEFAULT_CATALOG_TIMEOUT, 180
+        )
+        self.details_timeout = positive_int_env(
+            "TELEGRAM_DETAILS_TIMEOUT_SECONDS", DEFAULT_DETAILS_TIMEOUT, 60
+        )
         self.rate_limiter = SlidingWindowRateLimiter(rate_limit)
         self.denial_rate_limiter = SlidingWindowRateLimiter(3)
         self.scraper = FirstCryScraper()
         self.products_cache = {}
         self.user_states = {}  # Track user interaction states
         self.pending_mutations = {}
+        self._scrape_executor = ThreadPoolExecutor(
+            max_workers=self.scrape_worker_limit,
+            thread_name_prefix="firstcry-scrape",
+        )
+        self._active_scrapes = 0
+        self._scraping_users = set()
+        self._scrape_futures = set()
+        self._file_lock = threading.Lock()
+        self._config_mutation_lock = asyncio.Lock()
+        self._shutting_down = False
         
     def load_config(self):
         """Load configuration from YAML file"""
@@ -206,10 +247,67 @@ class HotWheelsBot:
             logging.exception("Could not clean obsolete monitor state keys")
             return False
 
-    def _load_managed_product(self, token):
-        config = self.load_config()
+    def _call_file_operation(self, operation, args):
+        with self._file_lock:
+            return operation(*args)
+
+    async def run_file_operation(self, operation, *args):
+        """Run short synchronized file work outside the Telegram event loop."""
+        if self._shutting_down:
+            raise BotShuttingDownError("The bot is shutting down")
+        return await asyncio.to_thread(self._call_file_operation, operation, args)
+
+    async def _load_managed_product(self, token):
+        config = await self.run_file_operation(self.load_config)
         product = resolve_management_token(config.get("products", []), token)
         return config, product
+
+    async def run_scrape(self, user_id, operation, *args, timeout, **kwargs):
+        """Run one bounded synchronous scrape without blocking Telegram updates."""
+        if self._shutting_down:
+            raise BotShuttingDownError("The bot is shutting down")
+        if user_id in self._scraping_users:
+            raise ScrapeBusyError("A scrape is already running for this user")
+        if self._active_scrapes >= self.scrape_worker_limit:
+            raise ScrapeBusyError("All scrape workers are busy")
+
+        self._scraping_users.add(user_id)
+        self._active_scrapes += 1
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(
+            self._scrape_executor,
+            functools.partial(operation, *args, **kwargs),
+        )
+        self._scrape_futures.add(future)
+
+        def release_capacity(completed):
+            self._scrape_futures.discard(completed)
+            self._active_scrapes -= 1
+            self._scraping_users.discard(user_id)
+
+        future.add_done_callback(release_capacity)
+        try:
+            return await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+        except asyncio.TimeoutError as error:
+            raise ScrapeTimeoutError(
+                f"Scrape exceeded the {timeout}-second deadline"
+            ) from error
+
+    async def shutdown(self, _application=None):
+        """Stop accepting work, cancel queued jobs, and drain bounded requests."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        pending = list(self._scrape_futures)
+        for future in pending:
+            future.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.to_thread(
+            self._scrape_executor.shutdown,
+            wait=True,
+            cancel_futures=True,
+        )
 
     def _prune_pending_mutations(self):
         now = time.monotonic()
@@ -467,6 +565,10 @@ Choose an option below:
             "⚙️ **Settings**\n\n"
             f"• Watchlist limit: **{self.watchlist_limit} products**\n"
             f"• Owner rate limit: **{self.rate_limiter.limit} actions/minute**\n"
+            f"• Concurrent retailer requests: **{self.scrape_worker_limit}**\n"
+            f"• Concurrent Telegram updates: **{self.concurrent_update_limit}**\n"
+            f"• Catalog deadline: **{self.catalog_timeout} seconds**\n"
+            f"• Product-detail deadline: **{self.details_timeout} seconds**\n"
             "• Access: **private owner-only chat**\n\n"
             "Notification credentials and advanced settings are managed through "
             "your private environment or GitHub Actions secrets; they are never shown here."
@@ -485,7 +587,7 @@ Choose an option below:
     async def show_managed_product(self, query, token):
         """Show safe actions for one stable watchlist identity."""
         self.user_states.pop(query.from_user.id, None)
-        config, product = self._load_managed_product(token)
+        config, product = await self._load_managed_product(token)
         del config
         if product is None:
             await self.recover_callback(
@@ -515,7 +617,7 @@ Choose an option below:
 
     async def confirm_remove_product(self, query, token):
         """Require a short-lived, item-bound confirmation before deletion."""
-        config, product = self._load_managed_product(token)
+        config, product = await self._load_managed_product(token)
         del config
         if product is None:
             await self.recover_callback(query, "That watchlist item no longer exists.")
@@ -565,43 +667,46 @@ Choose an option below:
             await self.show_watchlist(query)
             return
 
-        config = self.load_config()
-        products = config.get("products", [])
-        current = next(
-            (
-                product
-                for product in products
-                if product.get("id") == mutation["product_id"]
-            ),
-            None,
-        )
-        if current is not None:
-            current_snapshot = (
-                current["id"],
-                current.get("url"),
-                str(current.get("pincode")),
-                current.get("state_version", 0),
+        async with self._config_mutation_lock:
+            config = await self.run_file_operation(self.load_config)
+            products = config.get("products", [])
+            current = next(
+                (
+                    product
+                    for product in products
+                    if product.get("id") == mutation["product_id"]
+                ),
+                None,
             )
-            if current_snapshot != mutation["snapshot"]:
-                await self.recover_callback(
-                    query,
-                    "That item changed after this confirmation was created. Review it again.",
+            if current is not None:
+                current_snapshot = (
+                    current["id"],
+                    current.get("url"),
+                    str(current.get("pincode")),
+                    current.get("state_version", 0),
                 )
+                if current_snapshot != mutation["snapshot"]:
+                    await self.recover_callback(
+                        query,
+                        "That item changed after this confirmation was created. Review it again.",
+                    )
+                    return
+            remaining = [
+                product for product in products
+                if product.get("id") != mutation["product_id"]
+            ]
+            if len(remaining) == len(products):
+                mutation["completed"] = True
+                await query.answer("This item was already removed.", show_alert=True)
+                await self.show_watchlist(query)
                 return
-        remaining = [
-            product for product in products
-            if product.get("id") != mutation["product_id"]
-        ]
-        if len(remaining) == len(products):
-            mutation["completed"] = True
-            await query.answer("This item was already removed.", show_alert=True)
-            await self.show_watchlist(query)
-            return
 
-        config["products"] = remaining
-        self.save_config(config)
+            config["products"] = remaining
+            await self.run_file_operation(self.save_config, config)
         mutation["completed"] = True
-        cleaned = self.cleanup_monitor_state({mutation["state_key"]})
+        cleaned = await self.run_file_operation(
+            self.cleanup_monitor_state, {mutation["state_key"]}
+        )
         await query.answer("✅ Removed from watchlist.")
         await self.show_watchlist(query)
         if not cleaned:
@@ -612,7 +717,7 @@ Choose an option below:
 
     async def request_pincode_change(self, query, token):
         """Begin a pincode update bound to a stable product identity."""
-        config, product = self._load_managed_product(token)
+        config, product = await self._load_managed_product(token)
         del config
         if product is None:
             await self.recover_callback(query, "That watchlist item no longer exists.")
@@ -647,7 +752,38 @@ Choose an option below:
         if cache_key not in self.products_cache:
             await query.edit_message_text("🔍 **Searching for HotWheels products...**\n\nThis may take a moment...", parse_mode='Markdown')
             
-            result = self.scraper.search_hotwheels(pincode=pincode, max_pages=3)
+            try:
+                result = await self.run_scrape(
+                    user_id,
+                    self.scraper.search_hotwheels,
+                    pincode=pincode,
+                    max_pages=3,
+                    timeout=self.catalog_timeout,
+                )
+            except ScrapeBusyError:
+                await query.edit_message_text(
+                    "⏳ **A product search is already running**\n\n"
+                    "Please wait for it to finish before starting another search.",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")
+                    ]]),
+                    parse_mode="Markdown",
+                )
+                return
+            except ScrapeTimeoutError:
+                await query.edit_message_text(
+                    "⌛ **FirstCry took too long to respond**\n\n"
+                    "The bot stopped waiting at its deadline. No product was added. "
+                    "Please retry in a moment.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton(
+                            "🔄 Retry", callback_data=f"list:{pincode}:0"
+                        )],
+                        [InlineKeyboardButton("🔙 Back to Menu", callback_data="main_menu")],
+                    ]),
+                    parse_mode="Markdown",
+                )
+                return
             if result.status == CatalogSearchStatus.UNAVAILABLE:
                 await query.edit_message_text(
                     "⚠️ **FirstCry is temporarily unavailable**\n\n"
@@ -718,7 +854,7 @@ Choose an option below:
         
         product = products[product_idx]
         try:
-            validated = validate_product(product.get('title'), product.get('url'), pincode)
+            validate_product(product.get('title'), product.get('url'), pincode)
         except ProductInputError as error:
             logging.warning("Rejected unsafe catalog product: %s", error)
             await self.recover_callback(
@@ -729,8 +865,46 @@ Choose an option below:
         if acknowledge:
             await query.answer()
         
-        # Get detailed stock status
-        details = self.scraper.get_product_details(product['url'], pincode)
+        await query.edit_message_text(
+            "🔎 **Checking current product details...**\n\n"
+            "This can take a few seconds, but other bot actions remain available.",
+            parse_mode="Markdown",
+        )
+        try:
+            details = await self.run_scrape(
+                query.from_user.id,
+                self.scraper.get_product_details,
+                product['url'],
+                pincode,
+                timeout=self.details_timeout,
+            )
+        except ScrapeBusyError:
+            await query.edit_message_text(
+                "⏳ **Another product check is already running**\n\n"
+                "Wait for it to finish, then try this product again.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton(
+                        "🔙 Back to List", callback_data=f"list:{pincode}:{page}"
+                    )
+                ]]),
+                parse_mode="Markdown",
+            )
+            return
+        except ScrapeTimeoutError:
+            await query.edit_message_text(
+                "⌛ **The product check timed out**\n\n"
+                "FirstCry did not respond before the deadline. No watchlist change was made.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton(
+                        "🔄 Retry", callback_data=f"product:{pincode}:{page}:{product_idx}"
+                    )],
+                    [InlineKeyboardButton(
+                        "🔙 Back to List", callback_data=f"list:{pincode}:{page}"
+                    )],
+                ]),
+                parse_mode="Markdown",
+            )
+            return
         
         text = f"🚗 **{product['title']}**\n\n"
         text += f"💰 **Price:** {product['price']}\n"
@@ -778,37 +952,35 @@ Choose an option below:
             await query.answer(f"❌ Cannot add product: {error}", show_alert=True)
             return
         
-        # Load current config
-        config = self.load_config()
-        
-        # Check if product already exists
-        existing = any(
-            p.get('url') == validated.url
-            and str(p.get('pincode')) == validated.pincode
-            for p in config['products']
-        )
-        
-        if existing:
-            await query.answer("❌ Product already in watchlist!")
-            return
+        async with self._config_mutation_lock:
+            config = await self.run_file_operation(self.load_config)
 
-        if len(config.get("products", [])) >= self.watchlist_limit:
-            await query.answer(
-                f"❌ Watchlist limit reached ({self.watchlist_limit} products).",
-                show_alert=True,
+            existing = any(
+                p.get('url') == validated.url
+                and str(p.get('pincode')) == validated.pincode
+                for p in config['products']
             )
-            return
-        
-        # Add to watchlist
-        new_product = {
-            'id': new_product_id(),
-            'title': validated.title,
-            'url': validated.url,
-            'pincode': validated.pincode
-        }
-        
-        config['products'].append(new_product)
-        self.save_config(config)
+
+            if existing:
+                await query.answer("❌ Product already in watchlist!")
+                return
+
+            if len(config.get("products", [])) >= self.watchlist_limit:
+                await query.answer(
+                    f"❌ Watchlist limit reached ({self.watchlist_limit} products).",
+                    show_alert=True,
+                )
+                return
+
+            new_product = {
+                'id': new_product_id(),
+                'title': validated.title,
+                'url': validated.url,
+                'pincode': validated.pincode
+            }
+
+            config['products'].append(new_product)
+            await self.run_file_operation(self.save_config, config)
         
         await query.answer("✅ Added to watchlist!")
         
@@ -820,7 +992,7 @@ Choose an option below:
     async def show_watchlist(self, query):
         """Show user's watchlist"""
         self.user_states.pop(query.from_user.id, None)
-        config = self.load_config()
+        config = await self.run_file_operation(self.load_config)
         products = config.get('products', [])
         
         if not products:
@@ -859,7 +1031,21 @@ Choose an option below:
         
         test_message = "🧪 **Test notification from HotWheels Monitor!**\n\nYour Telegram notifications are working correctly! 🎉"
         
-        success = send_telegram(self.bot_token, str(query.from_user.id), test_message)
+        try:
+            success = await self.run_scrape(
+                query.from_user.id,
+                send_telegram,
+                self.bot_token,
+                str(query.from_user.id),
+                test_message,
+                timeout=self.details_timeout,
+            )
+        except ScrapeBusyError:
+            await query.answer("⏳ Another network request is still running.")
+            return
+        except ScrapeTimeoutError:
+            await query.answer("⌛ Telegram did not respond before the timeout.")
+            return
         
         if success:
             await query.answer("✅ Test notification sent!")
@@ -913,57 +1099,60 @@ Choose an option below:
                 )
                 return
 
-            config = self.load_config()
-            product = next(
-                (
-                    candidate
+            async with self._config_mutation_lock:
+                config = await self.run_file_operation(self.load_config)
+                product = next(
+                    (
+                        candidate
+                        for candidate in config.get("products", [])
+                        if candidate.get("id") == interaction["product_id"]
+                    ),
+                    None,
+                )
+                if product is None:
+                    self.user_states.pop(user_id, None)
+                    await update.message.reply_text(
+                        "⚠️ That watchlist item no longer exists. Open the refreshed watchlist.",
+                        reply_markup=self.get_main_menu(),
+                    )
+                    return
+
+                if str(product.get("pincode")) == pincode:
+                    self.user_states.pop(user_id, None)
+                    await update.message.reply_text(
+                        f"ℹ️ The pincode is already **{pincode}**. Nothing was changed.",
+                        reply_markup=self.get_main_menu(),
+                        parse_mode="Markdown",
+                    )
+                    return
+
+                duplicate = any(
+                    candidate.get("id") != product["id"]
+                    and candidate.get("url") == product.get("url")
+                    and str(candidate.get("pincode")) == pincode
                     for candidate in config.get("products", [])
-                    if candidate.get("id") == interaction["product_id"]
-                ),
-                None,
-            )
-            if product is None:
-                self.user_states.pop(user_id, None)
-                await update.message.reply_text(
-                    "⚠️ That watchlist item no longer exists. Open the refreshed watchlist.",
-                    reply_markup=self.get_main_menu(),
                 )
-                return
+                if duplicate:
+                    self.user_states.pop(user_id, None)
+                    await update.message.reply_text(
+                        "⚠️ This product is already watched for that pincode. "
+                        "No duplicate was created.",
+                        reply_markup=self.get_main_menu(),
+                    )
+                    return
 
-            if str(product.get("pincode")) == pincode:
-                self.user_states.pop(user_id, None)
-                await update.message.reply_text(
-                    f"ℹ️ The pincode is already **{pincode}**. Nothing was changed.",
-                    reply_markup=self.get_main_menu(),
-                    parse_mode="Markdown",
-                )
-                return
-
-            duplicate = any(
-                candidate.get("id") != product["id"]
-                and candidate.get("url") == product.get("url")
-                and str(candidate.get("pincode")) == pincode
-                for candidate in config.get("products", [])
-            )
-            if duplicate:
-                self.user_states.pop(user_id, None)
-                await update.message.reply_text(
-                    "⚠️ This product is already watched for that pincode. "
-                    "No duplicate was created.",
-                    reply_markup=self.get_main_menu(),
-                )
-                return
-
-            updated_product = dict(product)
-            updated_product["pincode"] = pincode
-            updated_product["state_version"] = product.get("state_version", 0) + 1
-            config["products"] = [
-                updated_product if candidate.get("id") == product["id"] else candidate
-                for candidate in config["products"]
-            ]
-            self.save_config(config)
+                updated_product = dict(product)
+                updated_product["pincode"] = pincode
+                updated_product["state_version"] = product.get("state_version", 0) + 1
+                config["products"] = [
+                    updated_product if candidate.get("id") == product["id"] else candidate
+                    for candidate in config["products"]
+                ]
+                await self.run_file_operation(self.save_config, config)
             self.user_states.pop(user_id, None)
-            cleaned = self.cleanup_monitor_state({interaction["old_state_key"]})
+            cleaned = await self.run_file_operation(
+                self.cleanup_monitor_state, {interaction["old_state_key"]}
+            )
             cleanup_note = ""
             if not cleaned:
                 cleanup_note = (
@@ -983,6 +1172,16 @@ Choose an option below:
                 parse_mode='Markdown'
             )
     
+    def build_application(self):
+        """Build the Telegram application with bounded update concurrency."""
+        return (
+            Application.builder()
+            .token(self.bot_token)
+            .concurrent_updates(self.concurrent_update_limit)
+            .post_shutdown(self.shutdown)
+            .build()
+        )
+
     def run(self):
         """Start the bot"""
         if not self.bot_token:
@@ -1000,7 +1199,7 @@ Choose an option below:
             logging.error("Invalid configuration; refusing to start bot:\n%s", error)
             return
         
-        application = Application.builder().token(self.bot_token).build()
+        application = self.build_application()
         
         # Add handlers
         application.add_handler(CommandHandler("start", self.start_command))

@@ -58,6 +58,10 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
 - `TELEGRAM_OWNER_ID` = your positive numeric Telegram user ID (required to run the interactive bot)
 - `TELEGRAM_MAX_REQUESTS_PER_MINUTE` = optional owner rate limit (default `30`)
 - `TELEGRAM_MAX_WATCHLIST_ITEMS` = optional watchlist quota (default `50`)
+- `TELEGRAM_MAX_CONCURRENT_SCRAPES` = optional global scrape worker limit (default `2`, maximum `8`)
+- `TELEGRAM_MAX_CONCURRENT_UPDATES` = optional Telegram dispatcher limit (default `8`, maximum `32`)
+- `TELEGRAM_CATALOG_TIMEOUT_SECONDS` = optional catalog deadline (default `45`)
+- `TELEGRAM_DETAILS_TIMEOUT_SECONDS` = optional product-detail deadline (default `20`)
 
 #### Email (optional)
 - `SMTP_HOST`
@@ -116,6 +120,14 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
    Buttons from an older bot version or expired catalog are handled as stale:
    the bot shows an explanation and a fresh main menu instead of silently doing
    nothing.
+
+   Slow synchronous FirstCry calls run in a bounded worker pool rather than on
+   the Telegram event loop, while the dispatcher handles a bounded number of
+   updates concurrently. The bot remains responsive, refuses excess
+   concurrent work with a busy message, and provides retry actions after a
+   deadline. Configuration and monitor-state file work is also moved to a
+   serialized background lane. During shutdown, new work is rejected and
+   queued/active workers are cancelled where possible or drained safely.
 
    The current storage model is intentionally **single-owner**. The bot refuses
    to start without `TELEGRAM_OWNER_ID`, rejects every command/callback/message

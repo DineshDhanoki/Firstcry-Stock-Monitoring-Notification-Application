@@ -394,6 +394,10 @@ TELEGRAM_CHAT_ID=replace_with_your_private_chat_id
 TELEGRAM_OWNER_ID=replace_with_your_positive_numeric_user_id
 TELEGRAM_MAX_REQUESTS_PER_MINUTE=30
 TELEGRAM_MAX_WATCHLIST_ITEMS=50
+TELEGRAM_MAX_CONCURRENT_SCRAPES=2
+TELEGRAM_MAX_CONCURRENT_UPDATES=8
+TELEGRAM_CATALOG_TIMEOUT_SECONDS=45
+TELEGRAM_DETAILS_TIMEOUT_SECONDS=20
 ```
 
 Then start the bot from `hotwheels-monitor/`:
@@ -410,6 +414,16 @@ choosing **Back to List** returns to the exact page you came from. **Settings**
 shows only safe operational limits—never tokens or credentials. If an old
 message contains an expired button, the bot explains that it is stale and
 offers a fresh recovery menu.
+
+Retailer scraping and local configuration/state I/O run outside the async
+Telegram event loop, and the Telegram dispatcher processes a bounded number of
+updates concurrently. Slow FirstCry responses therefore do not freeze unrelated
+commands. Scrapes have both a global worker limit and a per-user limit; excess
+requests receive a clear busy message instead of entering an unbounded queue.
+Catalog and product-detail deadlines produce retry buttons, and shutdown stops
+new submissions before draining the bounded workers. A timed-out synchronous
+request can continue inside its worker until the underlying HTTP timeout, so
+that worker remains reserved and is not falsely advertised as available.
 
 For safety:
 
@@ -599,6 +613,9 @@ service. Important limitations include:
   use.
 - The Telegram interface is single-owner, not a multi-tenant hosted service.
 - Rate limiting is process-local and resets when the Telegram process restarts.
+- Python threads cannot forcibly terminate an in-progress synchronous HTTP
+  call. User-facing deadlines return control immediately, while the bounded
+  worker remains occupied until the request reaches its network timeout.
 - Issue-driven repository writes remain disabled until their authorization and
   URL-validation boundary is complete.
 - Checkout and order placement are not implemented.
