@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import os
 import sys
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -131,6 +132,180 @@ def make_bot(owner_id=101):
 
 
 class TelegramAuthorizationTests(unittest.TestCase):
+    def test_slow_scrape_does_not_block_unrelated_telegram_update(self):
+        bot = make_bot()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_search(**_kwargs):
+            started.set()
+            release.wait(timeout=2)
+            return SimpleNamespace(
+                status=telegram_bot.CatalogSearchStatus.SUCCESS,
+                products=[],
+            )
+
+        bot.scraper.search_hotwheels = slow_search
+        query = FakeQuery(101)
+        message = FakeMessage(101)
+
+        async def scenario():
+            scrape = asyncio.create_task(bot.show_hotwheels_list(query, "400001"))
+            await asyncio.to_thread(started.wait, 1)
+            await asyncio.wait_for(
+                bot.start_command(FakeUpdate(message=message), None), timeout=0.1
+            )
+            self.assertIn("Welcome", message.replies[-1]["text"])
+            self.assertFalse(scrape.done())
+            release.set()
+            await scrape
+            await bot.shutdown()
+
+        asyncio.run(scenario())
+
+    def test_application_enables_bounded_concurrent_update_dispatch(self):
+        bot = make_bot()
+        builder = Mock()
+        builder.token.return_value = builder
+        builder.concurrent_updates.return_value = builder
+        builder.post_shutdown.return_value = builder
+        application = object()
+        builder.build.return_value = application
+        fake_application = SimpleNamespace(builder=Mock(return_value=builder))
+
+        with patch.object(telegram_bot, "Application", fake_application):
+            built = bot.build_application()
+
+        self.assertIs(application, built)
+        builder.token.assert_called_once_with("test-token")
+        builder.concurrent_updates.assert_called_once_with(
+            bot.concurrent_update_limit
+        )
+        builder.post_shutdown.assert_called_once_with(bot.shutdown)
+
+    def test_scrape_capacity_and_per_user_work_are_bounded(self):
+        bot = make_bot()
+        bot.scrape_worker_limit = 1
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_operation():
+            started.set()
+            release.wait(timeout=2)
+            return "done"
+
+        async def scenario():
+            first = asyncio.create_task(
+                bot.run_scrape(101, slow_operation, timeout=1)
+            )
+            await asyncio.to_thread(started.wait, 1)
+            with self.assertRaises(telegram_bot.ScrapeBusyError):
+                await bot.run_scrape(202, lambda: None, timeout=1)
+            release.set()
+            self.assertEqual("done", await first)
+            await bot.shutdown()
+
+        asyncio.run(scenario())
+
+    def test_timeout_feedback_keeps_underlying_capacity_reserved(self):
+        bot = make_bot()
+        bot.catalog_timeout = 0.01
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_search(**_kwargs):
+            started.set()
+            release.wait(timeout=2)
+            return SimpleNamespace(
+                status=telegram_bot.CatalogSearchStatus.SUCCESS,
+                products=[],
+            )
+
+        bot.scraper.search_hotwheels = slow_search
+        query = FakeQuery(101)
+
+        async def scenario():
+            await bot.show_hotwheels_list(query, "400001")
+            self.assertIn("too long", query.edits[-1]["text"])
+            callbacks = [
+                button.callback_data
+                for row in query.edits[-1]["reply_markup"].inline_keyboard
+                for button in row
+            ]
+            self.assertIn("list:400001:0", callbacks)
+            with self.assertRaises(telegram_bot.ScrapeBusyError):
+                await bot.run_scrape(101, lambda: None, timeout=1)
+            release.set()
+            while bot._active_scrapes:
+                await asyncio.sleep(0)
+            await bot.shutdown()
+
+        asyncio.run(scenario())
+
+    def test_file_work_runs_off_loop_and_is_serialized(self):
+        bot = make_bot()
+        started = threading.Event()
+        release = threading.Event()
+        active = 0
+        maximum_active = 0
+        counter_lock = threading.Lock()
+
+        def slow_file_operation(value):
+            nonlocal active, maximum_active
+            with counter_lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            started.set()
+            release.wait(timeout=2)
+            with counter_lock:
+                active -= 1
+            return value
+
+        message = FakeMessage(101)
+
+        async def scenario():
+            first = asyncio.create_task(
+                bot.run_file_operation(slow_file_operation, "one")
+            )
+            second = asyncio.create_task(
+                bot.run_file_operation(slow_file_operation, "two")
+            )
+            await asyncio.to_thread(started.wait, 1)
+            await asyncio.wait_for(
+                bot.start_command(FakeUpdate(message=message), None), timeout=0.1
+            )
+            self.assertIn("Welcome", message.replies[-1]["text"])
+            release.set()
+            self.assertEqual(["one", "two"], await asyncio.gather(first, second))
+            self.assertEqual(1, maximum_active)
+            await bot.shutdown()
+
+        asyncio.run(scenario())
+
+    def test_shutdown_rejects_new_work_and_drains_active_scrape(self):
+        bot = make_bot()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_operation():
+            started.set()
+            release.wait(timeout=2)
+
+        async def scenario():
+            active = asyncio.create_task(
+                bot.run_scrape(101, slow_operation, timeout=1)
+            )
+            await asyncio.to_thread(started.wait, 1)
+            shutdown = asyncio.create_task(bot.shutdown())
+            await asyncio.sleep(0)
+            with self.assertRaises(telegram_bot.BotShuttingDownError):
+                await bot.run_scrape(202, lambda: None, timeout=1)
+            release.set()
+            await shutdown
+            await asyncio.gather(active, return_exceptions=True)
+
+        asyncio.run(scenario())
+
     def test_settings_button_has_a_real_safe_destination(self):
         bot = make_bot()
         query = FakeQuery(101, data="settings")
@@ -139,6 +314,9 @@ class TelegramAuthorizationTests(unittest.TestCase):
 
         self.assertIn("Settings", query.edits[-1]["text"])
         self.assertIn("private owner-only", query.edits[-1]["text"])
+        self.assertIn("Concurrent retailer requests", query.edits[-1]["text"])
+        self.assertIn("Concurrent Telegram updates", query.edits[-1]["text"])
+        self.assertIn("Catalog deadline", query.edits[-1]["text"])
         callbacks = [
             button.callback_data
             for row in query.edits[-1]["reply_markup"].inline_keyboard
