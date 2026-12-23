@@ -11,7 +11,8 @@ It runs automatically every 15 minutes using **GitHub Actions**, so it works eve
 - **📱 Telegram Menu Interface** - No more terminal commands needed
 - **🔔 Smart Notifications** - Get notified when products are back in stock
 - **📍 Pincode Support** - Check availability for your location
-- **📋 Watchlist Management** - Add/remove products through Telegram
+- **📋 Watchlist Management** - Add products, correct pincodes, and remove
+  specific items through Telegram with explicit deletion confirmation
 - **🧪 Test Mode** - Test notifications before going live
 - **🔒 Secure Setup** - Environment variables for credentials
 
@@ -106,6 +107,8 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
    - Open a private chat with the bot you created through BotFather
    - Send `/start` to see the menu
    - Browse HotWheels products and add to watchlist
+   - Open **My Watchlist → Manage** to change an item's pincode or remove it
+   - Confirm destructive removals; stale and repeated confirmation buttons are safe
    - Test notifications through the bot
    - Use Settings to view safe limits without exposing credentials
    - Return from product details to the same pincode and catalog page

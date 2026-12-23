@@ -227,6 +227,10 @@ class TelegramAuthorizationTests(unittest.TestCase):
             "list:400001:0": "list",
             "product:400001:0:0": "product",
             "add:400001:0:0": "add",
+            "manage:0123456789abcdef": "manage",
+            "remove:0123456789abcdef": "remove",
+            "pin-edit:0123456789abcdef": "pin_edit",
+            "remove-confirm:abcdefgh": "remove_confirm",
         }
         for callback, kind in representative_dynamic_actions.items():
             self.assertEqual(kind, telegram_bot.parse_callback_data(callback).kind)
@@ -244,10 +248,24 @@ class TelegramAuthorizationTests(unittest.TestCase):
             "list": "list:400001:0",
             "product": "product:400001:0:0",
             "add": "add:400001:0:0",
+            "manage": "manage:0123456789abcdef",
+            "remove": "remove:0123456789abcdef",
+            "pin_edit": "pin-edit:0123456789abcdef",
+            "remove_confirm": "remove-confirm:abcdefgh",
         }
 
         self.assertEqual(
-            set(telegram_bot.STATIC_CALLBACKS) | {"pincode", "list", "product", "add"},
+            set(telegram_bot.STATIC_CALLBACKS)
+            | {
+                "pincode",
+                "list",
+                "product",
+                "add",
+                "manage",
+                "remove",
+                "pin_edit",
+                "remove_confirm",
+            },
             set(representatives),
         )
 
@@ -260,6 +278,10 @@ class TelegramAuthorizationTests(unittest.TestCase):
                 bot.show_hotwheels_list = AsyncMock()
                 bot.show_product_details = AsyncMock()
                 bot.add_to_watchlist = AsyncMock()
+                bot.show_managed_product = AsyncMock()
+                bot.confirm_remove_product = AsyncMock()
+                bot.remove_product = AsyncMock()
+                bot.request_pincode_change = AsyncMock()
 
                 asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
 
@@ -273,8 +295,234 @@ class TelegramAuthorizationTests(unittest.TestCase):
                     bot.show_product_details.assert_awaited_once()
                 elif kind == "add":
                     bot.add_to_watchlist.assert_awaited_once()
+                elif kind == "manage":
+                    bot.show_managed_product.assert_awaited_once()
+                elif kind == "remove":
+                    bot.confirm_remove_product.assert_awaited_once()
+                elif kind == "remove_confirm":
+                    bot.remove_product.assert_awaited_once()
+                elif kind == "pin_edit":
+                    bot.request_pincode_change.assert_awaited_once()
                 else:
                     self.assertEqual(1, len(query.edits))
+
+    def test_watchlist_renders_stable_manage_actions(self):
+        bot = make_bot()
+        product = {
+            "id": "stable-product",
+            "title": "Hot Wheels Twin Mill",
+            "url": "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail",
+            "pincode": "400001",
+        }
+        bot.load_config = Mock(return_value={"products": [product]})
+        query = FakeQuery(101)
+
+        asyncio.run(bot.show_watchlist(query))
+
+        callbacks = [
+            button.callback_data
+            for row in query.edits[-1]["reply_markup"].inline_keyboard
+            for button in row
+        ]
+        expected = telegram_bot.management_token(product["id"])
+        self.assertIn(f"manage:{expected}", callbacks)
+
+    def test_remove_requires_confirmation_then_is_idempotent(self):
+        bot = make_bot()
+        product = {
+            "id": "stable-product",
+            "title": "Hot Wheels Twin Mill",
+            "url": "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail",
+            "pincode": "400001",
+        }
+        current = {"products": [product]}
+        bot.load_config = Mock(side_effect=lambda: current)
+
+        def save_config(updated):
+            current["products"] = updated["products"]
+
+        bot.save_config = Mock(side_effect=save_config)
+        bot.cleanup_monitor_state = Mock(return_value=True)
+        token = telegram_bot.management_token(product["id"])
+        request = FakeQuery(101, data=f"remove:{token}")
+
+        asyncio.run(bot.handle_callback(FakeUpdate(query=request), None))
+
+        bot.save_config.assert_not_called()
+        confirm_callback = request.edits[-1]["reply_markup"].inline_keyboard[0][0].callback_data
+        confirm = FakeQuery(101, data=confirm_callback)
+        asyncio.run(bot.handle_callback(FakeUpdate(query=confirm), None))
+
+        self.assertEqual([], current["products"])
+        bot.save_config.assert_called_once()
+        bot.cleanup_monitor_state.assert_called_once_with({"stable-product_400001"})
+
+        duplicate = FakeQuery(101, data=confirm_callback)
+        asyncio.run(bot.handle_callback(FakeUpdate(query=duplicate), None))
+        bot.save_config.assert_called_once()
+        self.assertIn("already removed", duplicate.answers[-1]["text"])
+
+    def test_stale_remove_confirmation_cannot_mutate(self):
+        bot = make_bot()
+        bot.save_config = Mock()
+        bot.cleanup_monitor_state = Mock()
+        query = FakeQuery(101, data="remove-confirm:abcdefgh")
+
+        asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
+
+        bot.save_config.assert_not_called()
+        bot.cleanup_monitor_state.assert_not_called()
+        self.assertTrue(query.answers[-1]["show_alert"])
+        self.assertIn("expired", query.answers[-1]["text"])
+
+    def test_unauthorized_user_cannot_confirm_removal(self):
+        bot = make_bot()
+        bot.pending_mutations["abcdefgh"] = {
+            "owner_id": 101,
+            "product_id": "stable-product",
+            "state_key": "stable-product_400001",
+            "snapshot": (
+                "stable-product",
+                "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail",
+                "400001",
+                0,
+            ),
+            "expires_at": float("inf"),
+            "completed": False,
+        }
+        bot.save_config = Mock()
+        bot.cleanup_monitor_state = Mock()
+        query = FakeQuery(202, data="remove-confirm:abcdefgh")
+
+        asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
+
+        bot.save_config.assert_not_called()
+        bot.cleanup_monitor_state.assert_not_called()
+        self.assertIn("owner-only", query.answers[-1]["text"])
+
+    def test_pincode_change_preserves_identity_and_resets_state_generation(self):
+        bot = make_bot()
+        product = {
+            "id": "stable-product",
+            "title": "Hot Wheels Twin Mill",
+            "url": "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail",
+            "pincode": "400001",
+        }
+        current = {"products": [product]}
+        bot.load_config = Mock(side_effect=lambda: current)
+
+        def save_config(updated):
+            current["products"] = updated["products"]
+
+        bot.save_config = Mock(side_effect=save_config)
+        bot.cleanup_monitor_state = Mock(return_value=True)
+        token = telegram_bot.management_token(product["id"])
+        request = FakeQuery(101, data=f"pin-edit:{token}")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=request), None))
+
+        message = FakeMessage(101, text="560001")
+        asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
+
+        updated = current["products"][0]
+        self.assertEqual("stable-product", updated["id"])
+        self.assertEqual("560001", updated["pincode"])
+        self.assertEqual(1, updated["state_version"])
+        bot.cleanup_monitor_state.assert_called_once_with({"stable-product_400001"})
+        self.assertIn("Pincode updated", message.replies[-1]["text"])
+
+    def test_same_pincode_is_an_idempotent_noop(self):
+        bot = make_bot()
+        product = {
+            "id": "stable-product",
+            "title": "Hot Wheels Twin Mill",
+            "url": "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail",
+            "pincode": "400001",
+        }
+        bot.load_config = Mock(return_value={"products": [product]})
+        bot.save_config = Mock()
+        bot.cleanup_monitor_state = Mock()
+        bot.user_states[101] = {
+            "action": "change_pincode",
+            "product_id": product["id"],
+            "old_state_key": "stable-product_400001",
+        }
+        message = FakeMessage(101, text="400001")
+
+        asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
+
+        bot.save_config.assert_not_called()
+        bot.cleanup_monitor_state.assert_not_called()
+        self.assertIn("already", message.replies[-1]["text"])
+
+    def test_cancelled_pincode_edit_cannot_mutate_from_a_later_message(self):
+        bot = make_bot()
+        product = {
+            "id": "stable-product",
+            "title": "Hot Wheels Twin Mill",
+            "url": "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail",
+            "pincode": "400001",
+        }
+        bot.load_config = Mock(return_value={"products": [product]})
+        bot.save_config = Mock()
+        token = telegram_bot.management_token(product["id"])
+
+        edit = FakeQuery(101, data=f"pin-edit:{token}")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=edit), None))
+        cancel = FakeQuery(101, data=f"manage:{token}")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=cancel), None))
+        message = FakeMessage(101, text="560001")
+        asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
+
+        bot.save_config.assert_not_called()
+        self.assertNotIn(101, bot.user_states)
+        self.assertIn("Use the menu", message.replies[-1]["text"])
+
+    def test_changed_item_invalidates_old_removal_confirmation(self):
+        bot = make_bot()
+        original = {
+            "id": "stable-product",
+            "title": "Hot Wheels Twin Mill",
+            "url": "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail",
+            "pincode": "400001",
+        }
+        bot.load_config = Mock(return_value={"products": [original]})
+        token = telegram_bot.management_token(original["id"])
+        request = FakeQuery(101, data=f"remove:{token}")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=request), None))
+        confirm_callback = request.edits[-1]["reply_markup"].inline_keyboard[0][0].callback_data
+
+        changed = {**original, "pincode": "560001", "state_version": 1}
+        bot.load_config = Mock(return_value={"products": [changed]})
+        bot.save_config = Mock()
+        confirm = FakeQuery(101, data=confirm_callback)
+        asyncio.run(bot.handle_callback(FakeUpdate(query=confirm), None))
+
+        bot.save_config.assert_not_called()
+        self.assertTrue(confirm.answers[-1]["show_alert"])
+        self.assertIn("changed", confirm.answers[-1]["text"])
+
+    def test_pincode_change_refuses_duplicate_watch_target(self):
+        bot = make_bot()
+        url = "https://www.firstcry.com/hot-wheels/twin-mill/1/product-detail"
+        products = [
+            {"id": "one", "title": "One", "url": url, "pincode": "400001"},
+            {"id": "two", "title": "Two", "url": url, "pincode": "560001"},
+        ]
+        bot.load_config = Mock(return_value={"products": products})
+        bot.save_config = Mock()
+        bot.cleanup_monitor_state = Mock()
+        bot.user_states[101] = {
+            "action": "change_pincode",
+            "product_id": "one",
+            "old_state_key": "one_400001",
+        }
+        message = FakeMessage(101, text="560001")
+
+        asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
+
+        bot.save_config.assert_not_called()
+        bot.cleanup_monitor_state.assert_not_called()
+        self.assertIn("already watched", message.replies[-1]["text"])
 
     def test_owner_can_open_menu_in_private_chat(self):
         bot = make_bot()

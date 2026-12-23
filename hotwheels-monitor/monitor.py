@@ -9,6 +9,7 @@ from config_validation import (
     load_config_file,
     save_config_file,
 )
+from watchlist_identity import active_state_keys, new_product_id, product_state_key
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -208,6 +209,14 @@ def run_monitor(test_mode=False):
     cfg = load_yaml()
     state = load_state()
 
+    active_keys = active_state_keys(cfg["products"])
+    orphaned_keys = set(state) - active_keys
+    if orphaned_keys:
+        logging.info("Removing %s orphaned monitor state entries", len(orphaned_keys))
+        for orphaned_key in orphaned_keys:
+            state.pop(orphaned_key, None)
+        save_state(state)
+
     # Load environment variables
     load_dotenv()
 
@@ -273,7 +282,7 @@ def run_monitor(test_mode=False):
     # Normal monitoring mode
     for product in cfg["products"]:
         url, title, pincode = product["url"], product["title"], product.get("pincode")
-        key = f"{product['id']}_{pincode}"
+        key = product_state_key(product)
         logging.info("Checking %s (pincode %s)", title, pincode)
 
         html = fetch_html(url, pincode)
@@ -386,7 +395,7 @@ def menu():
             except ProductInputError as error:
                 print(f"Invalid product: {error}")
                 continue
-            pid = f"prod{len(cfg['products'])+1}"
+            pid = new_product_id()
             cfg["products"].append({
                 "id": pid,
                 "title": product.title,
