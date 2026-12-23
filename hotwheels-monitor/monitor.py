@@ -1,4 +1,4 @@
-import requests, os, time, logging, sys, argparse
+import requests, os, time, logging, argparse
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
@@ -7,9 +7,10 @@ from product_validation import ProductInputError, safe_firstcry_get, validate_pr
 from config_validation import (
     ConfigValidationError,
     load_config_file,
-    save_config_file,
 )
-from watchlist_identity import active_state_keys, new_product_id, product_state_key
+from watchlist_identity import active_state_keys, product_state_key
+from watchlist_mutations import add_product, remove_product_by_id
+from watchlist_store import LocalWatchlistStore
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -22,9 +23,6 @@ _state_store = None
 # ---------- Helpers ----------
 def load_yaml(path=CONFIG_FILE):
     return load_config_file(path)
-
-def save_yaml(cfg, path=CONFIG_FILE):
-    save_config_file(cfg, path)
 
 def load_state():
     global _state_store
@@ -376,8 +374,9 @@ def run_monitor(test_mode=False):
 
 # ---------- CLI ----------
 def menu():
-    cfg = load_yaml()
+    store = LocalWatchlistStore(CONFIG_FILE)
     while True:
+        cfg = store.read().config
         print("\n==== HotWheels Stock Watcher ====")
         print("1. Add product")
         print("2. Remove product")
@@ -395,23 +394,28 @@ def menu():
             except ProductInputError as error:
                 print(f"Invalid product: {error}")
                 continue
-            pid = new_product_id()
-            cfg["products"].append({
-                "id": pid,
-                "title": product.title,
-                "url": product.url,
-                "pincode": product.pincode,
-            })
-            save_yaml(cfg)
-            print(f"✅ Added {product.title} [{product.pincode}]")
+            _snapshot, result = store.update(
+                lambda config: add_product(
+                    config, product.title, product.url, product.pincode
+                )
+            )
+            if result.status == "duplicate":
+                print("That URL and pincode are already in the watchlist.")
+            else:
+                print(f"✅ Added {product.title} [{product.pincode}]")
         elif choice == "2":
             for i, p in enumerate(cfg["products"], 1):
                 print(f"{i}. {p['title']} [{p['pincode']}]")
             idx = input("Enter product number to remove: ").strip()
             if idx.isdigit() and 1 <= int(idx) <= len(cfg["products"]):
-                removed = cfg["products"].pop(int(idx)-1)
-                save_yaml(cfg)
-                print(f"❌ Removed {removed['title']}")
+                selected = cfg["products"][int(idx)-1]
+                _snapshot, result = store.update(
+                    lambda config: remove_product_by_id(config, selected["id"])
+                )
+                if result.status == "removed":
+                    print(f"❌ Removed {result.previous['title']}")
+                else:
+                    print("That product changed or was already removed; refresh and retry.")
             else:
                 print("Invalid choice")
         elif choice == "3":

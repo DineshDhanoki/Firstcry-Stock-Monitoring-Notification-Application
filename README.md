@@ -470,8 +470,26 @@ The top-level `schema_version` must remain `1`. Every product needs:
 | `url` | The real HTTPS FirstCry product-detail URL |
 | `pincode` | The six-digit delivery pincode to check |
 
+Products added through Telegram, the local menu, or authorized GitHub Issue
+commands receive a full UUID-based ID such as
+`prod_4d0f9a7b4a19451c97a6a9d18ccba319`. IDs already present in older valid
+configurations are preserved so their notification history remains attached to
+the same product. New IDs are generated and checked against the latest locked
+snapshot; they are never derived from list position or product count.
+
+Local watchlist mutations use one transaction covering read, validation,
+mutation, and atomic replacement. A process-safe lock prevents Telegram and
+the local CLI from overwriting each other's changes, while a SHA-256 revision
+allows callers to reject stale optimistic writes. The lock file is
+`hotwheels-monitor/.config.yaml.lock` and contains no watchlist data or secrets.
+GitHub Issue commands use the Contents API blob SHA as their remote optimistic
+revision. If another commit wins the race, the stale command leaves the issue
+open and explains how to retry instead of reporting false success.
+
 Keep pincodes quoted so YAML treats them as text. Do not place passwords,
 tokens, email credentials, cookies, or payment information in this file.
+Direct edits made by an editor do not participate in the application lock, so
+stop local writers or use the supported interfaces while editing manually.
 Validate changes without contacting FirstCry:
 
 ```bash

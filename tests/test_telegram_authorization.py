@@ -516,39 +516,42 @@ class TelegramAuthorizationTests(unittest.TestCase):
         current = {"products": [product]}
         bot.load_config = Mock(side_effect=lambda: current)
 
-        def save_config(updated):
-            current["products"] = updated["products"]
+        def remove_product(_mutation):
+            removed = current["products"].pop()
+            return telegram_bot.WatchlistMutationResult(
+                "removed", previous=removed
+            )
 
-        bot.save_config = Mock(side_effect=save_config)
+        bot.remove_confirmed_product = Mock(side_effect=remove_product)
         bot.cleanup_monitor_state = Mock(return_value=True)
         token = telegram_bot.management_token(product["id"])
         request = FakeQuery(101, data=f"remove:{token}")
 
         asyncio.run(bot.handle_callback(FakeUpdate(query=request), None))
 
-        bot.save_config.assert_not_called()
+        bot.remove_confirmed_product.assert_not_called()
         confirm_callback = request.edits[-1]["reply_markup"].inline_keyboard[0][0].callback_data
         confirm = FakeQuery(101, data=confirm_callback)
         asyncio.run(bot.handle_callback(FakeUpdate(query=confirm), None))
 
         self.assertEqual([], current["products"])
-        bot.save_config.assert_called_once()
+        bot.remove_confirmed_product.assert_called_once()
         bot.cleanup_monitor_state.assert_called_once_with({"stable-product_400001"})
 
         duplicate = FakeQuery(101, data=confirm_callback)
         asyncio.run(bot.handle_callback(FakeUpdate(query=duplicate), None))
-        bot.save_config.assert_called_once()
+        bot.remove_confirmed_product.assert_called_once()
         self.assertIn("already removed", duplicate.answers[-1]["text"])
 
     def test_stale_remove_confirmation_cannot_mutate(self):
         bot = make_bot()
-        bot.save_config = Mock()
+        bot.remove_confirmed_product = Mock()
         bot.cleanup_monitor_state = Mock()
         query = FakeQuery(101, data="remove-confirm:abcdefgh")
 
         asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
 
-        bot.save_config.assert_not_called()
+        bot.remove_confirmed_product.assert_not_called()
         bot.cleanup_monitor_state.assert_not_called()
         self.assertTrue(query.answers[-1]["show_alert"])
         self.assertIn("expired", query.answers[-1]["text"])
@@ -568,13 +571,13 @@ class TelegramAuthorizationTests(unittest.TestCase):
             "expires_at": float("inf"),
             "completed": False,
         }
-        bot.save_config = Mock()
+        bot.remove_confirmed_product = Mock()
         bot.cleanup_monitor_state = Mock()
         query = FakeQuery(202, data="remove-confirm:abcdefgh")
 
         asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
 
-        bot.save_config.assert_not_called()
+        bot.remove_confirmed_product.assert_not_called()
         bot.cleanup_monitor_state.assert_not_called()
         self.assertIn("owner-only", query.answers[-1]["text"])
 
@@ -589,10 +592,13 @@ class TelegramAuthorizationTests(unittest.TestCase):
         current = {"products": [product]}
         bot.load_config = Mock(side_effect=lambda: current)
 
-        def save_config(updated):
-            current["products"] = updated["products"]
+        updated = {**product, "pincode": "560001", "state_version": 1}
 
-        bot.save_config = Mock(side_effect=save_config)
+        bot.change_managed_pincode = Mock(
+            return_value=telegram_bot.WatchlistMutationResult(
+                "changed", product=updated, previous=product
+            )
+        )
         bot.cleanup_monitor_state = Mock(return_value=True)
         token = telegram_bot.management_token(product["id"])
         request = FakeQuery(101, data=f"pin-edit:{token}")
@@ -601,7 +607,6 @@ class TelegramAuthorizationTests(unittest.TestCase):
         message = FakeMessage(101, text="560001")
         asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
 
-        updated = current["products"][0]
         self.assertEqual("stable-product", updated["id"])
         self.assertEqual("560001", updated["pincode"])
         self.assertEqual(1, updated["state_version"])
@@ -617,7 +622,11 @@ class TelegramAuthorizationTests(unittest.TestCase):
             "pincode": "400001",
         }
         bot.load_config = Mock(return_value={"products": [product]})
-        bot.save_config = Mock()
+        bot.change_managed_pincode = Mock(
+            return_value=telegram_bot.WatchlistMutationResult(
+                "unchanged", product=product
+            )
+        )
         bot.cleanup_monitor_state = Mock()
         bot.user_states[101] = {
             "action": "change_pincode",
@@ -628,7 +637,9 @@ class TelegramAuthorizationTests(unittest.TestCase):
 
         asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
 
-        bot.save_config.assert_not_called()
+        bot.change_managed_pincode.assert_called_once_with(
+            "stable-product", "400001"
+        )
         bot.cleanup_monitor_state.assert_not_called()
         self.assertIn("already", message.replies[-1]["text"])
 
@@ -641,7 +652,7 @@ class TelegramAuthorizationTests(unittest.TestCase):
             "pincode": "400001",
         }
         bot.load_config = Mock(return_value={"products": [product]})
-        bot.save_config = Mock()
+        bot.change_managed_pincode = Mock()
         token = telegram_bot.management_token(product["id"])
 
         edit = FakeQuery(101, data=f"pin-edit:{token}")
@@ -651,7 +662,7 @@ class TelegramAuthorizationTests(unittest.TestCase):
         message = FakeMessage(101, text="560001")
         asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
 
-        bot.save_config.assert_not_called()
+        bot.change_managed_pincode.assert_not_called()
         self.assertNotIn(101, bot.user_states)
         self.assertIn("Use the menu", message.replies[-1]["text"])
 
@@ -671,11 +682,15 @@ class TelegramAuthorizationTests(unittest.TestCase):
 
         changed = {**original, "pincode": "560001", "state_version": 1}
         bot.load_config = Mock(return_value={"products": [changed]})
-        bot.save_config = Mock()
+        bot.remove_confirmed_product = Mock(
+            return_value=telegram_bot.WatchlistMutationResult(
+                "changed", product=changed
+            )
+        )
         confirm = FakeQuery(101, data=confirm_callback)
         asyncio.run(bot.handle_callback(FakeUpdate(query=confirm), None))
 
-        bot.save_config.assert_not_called()
+        bot.remove_confirmed_product.assert_called_once()
         self.assertTrue(confirm.answers[-1]["show_alert"])
         self.assertIn("changed", confirm.answers[-1]["text"])
 
@@ -687,7 +702,11 @@ class TelegramAuthorizationTests(unittest.TestCase):
             {"id": "two", "title": "Two", "url": url, "pincode": "560001"},
         ]
         bot.load_config = Mock(return_value={"products": products})
-        bot.save_config = Mock()
+        bot.change_managed_pincode = Mock(
+            return_value=telegram_bot.WatchlistMutationResult(
+                "duplicate", product=products[0]
+            )
+        )
         bot.cleanup_monitor_state = Mock()
         bot.user_states[101] = {
             "action": "change_pincode",
@@ -698,7 +717,7 @@ class TelegramAuthorizationTests(unittest.TestCase):
 
         asyncio.run(bot.handle_message(FakeUpdate(message=message), None))
 
-        bot.save_config.assert_not_called()
+        bot.change_managed_pincode.assert_called_once_with("one", "560001")
         bot.cleanup_monitor_state.assert_not_called()
         self.assertIn("already watched", message.replies[-1]["text"])
 
@@ -792,26 +811,37 @@ class TelegramAuthorizationTests(unittest.TestCase):
         bot.products_cache["products_400001"] = [
             {"title": "New", "url": "https://www.firstcry.com/hot-wheels/new/1/product-detail", "price": "100"}
         ]
-        bot.load_config = Mock(
-            return_value={
-                "products": [
-                    {
-                        "id": "existing",
-                        "title": "Existing",
-                        "url": "https://www.firstcry.com/existing",
-                        "pincode": "400001",
-                    }
-                ]
-            }
+        bot.add_validated_product = Mock(
+            return_value=telegram_bot.WatchlistMutationResult("limit")
         )
-        bot.save_config = Mock()
         query = FakeQuery(101)
 
         asyncio.run(bot.add_to_watchlist(query, 0))
 
-        bot.save_config.assert_not_called()
+        bot.add_validated_product.assert_called_once()
         self.assertIn("limit reached", query.answers[-1]["text"])
         self.assertTrue(query.answers[-1]["show_alert"])
+
+    def test_watchlist_lock_conflict_is_explained_for_retry(self):
+        bot = make_bot()
+        bot.user_states["101_pincode"] = "400001"
+        bot.products_cache["products_400001"] = [
+            {
+                "title": "New",
+                "url": "https://www.firstcry.com/hot-wheels/new/1/product-detail",
+                "price": "100",
+            }
+        ]
+        bot.add_validated_product = Mock(
+            side_effect=telegram_bot.WatchlistLockTimeout("busy")
+        )
+        query = FakeQuery(101)
+
+        asyncio.run(bot.add_to_watchlist(query, 0))
+
+        self.assertTrue(query.answers[-1]["show_alert"])
+        self.assertIn("concurrently", query.answers[-1]["text"])
+        self.assertIn("retry", query.answers[-1]["text"].lower())
 
     def test_missing_owner_configuration_fails_closed(self):
         with patch.dict(

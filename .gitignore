@@ -32,6 +32,7 @@ bot_state.json
 state.json.bak
 bot_state.json.bak
 hotwheels-monitor/config.yaml.bak
+**/.config.yaml.lock
 *.log
 logs/
 

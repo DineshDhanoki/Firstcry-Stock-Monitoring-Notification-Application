@@ -17,6 +17,10 @@ from product_validation import (  # noqa: E402
     validate_product_reference,
 )
 from config_validation import validate_config  # noqa: E402
+from watchlist_mutations import (  # noqa: E402
+    add_product,
+    remove_product_by_target,
+)
 
 
 CONFIG_PATH = "hotwheels-monitor/config.yaml"
@@ -116,16 +120,12 @@ def load_repository_config(repo):
 
 
 def serialize_config(config):
-    return yaml.safe_dump(config, sort_keys=False)
+    return yaml.safe_dump(validate_config(config), sort_keys=False)
 
 
-def next_product_id(products):
-    """Preserve the current ID convention until stable IDs are addressed in #16."""
-    used = {product.get("id") for product in products}
-    candidate = len(products) + 1
-    while f"prod{candidate}" in used:
-        candidate += 1
-    return f"prod{candidate}"
+def repository_conflict(error):
+    """Recognize GitHub optimistic-concurrency failures without hiding outages."""
+    return getattr(error, "status", None) == 409
 
 
 def authorized_issue_actor(actor, repository_owner, allowed_actors=""):
@@ -195,37 +195,22 @@ def handle_issue_event(
         return "listed"
 
     if command.action == "add":
-        duplicate = any(
-            product.get("url") == command.url
-            and str(product.get("pincode")) == command.pincode
-            for product in products
+        result = add_product(
+            config,
+            command.title,
+            command.url,
+            command.pincode,
         )
-        if duplicate:
+        if result.status == "duplicate":
             issue.create_comment(
                 "ℹ️ That URL and pincode are already present. No configuration was changed."
             )
             return "unchanged"
-        products.append(
-            {
-                "id": next_product_id(products),
-                "title": command.title,
-                "url": command.url,
-                "pincode": command.pincode,
-            }
-        )
         commit_message = f"Add watchlist product via issue #{issue.number}"
         success_message = f"✅ Added **{command.title}** for pincode `{command.pincode}`."
     else:
-        original_count = len(products)
-        config["products"] = [
-            product
-            for product in products
-            if not (
-                product.get("url") == command.url
-                and str(product.get("pincode")) == command.pincode
-            )
-        ]
-        if len(config["products"]) == original_count:
+        result = remove_product_by_target(config, command.url, command.pincode)
+        if result.status == "missing":
             issue.create_comment(
                 "ℹ️ No watchlist entry matched that URL and pincode. No configuration was changed."
             )
@@ -233,12 +218,22 @@ def handle_issue_event(
         commit_message = f"Remove watchlist product via issue #{issue.number}"
         success_message = f"✅ Removed the matching product for pincode `{command.pincode}`."
 
-    repo.update_file(
-        CONFIG_PATH,
-        commit_message,
-        serialize_config(config),
-        sha,
-    )
+    try:
+        repo.update_file(
+            CONFIG_PATH,
+            commit_message,
+            serialize_config(config),
+            sha,
+        )
+    except Exception as error:
+        if not repository_conflict(error):
+            raise
+        issue.create_comment(
+            "⚠️ The watchlist changed while this command was running, so no stale "
+            "configuration was written. Please close this issue and submit the command "
+            "again to retry against the latest revision."
+        )
+        return "conflict"
     issue.create_comment(success_message)
     issue.edit(state="closed")
     return "updated"

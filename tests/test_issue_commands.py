@@ -101,6 +101,10 @@ class FakeIssue:
         self.edits.append(kwargs)
 
 
+class FakeRepositoryConflict(RuntimeError):
+    status = 409
+
+
 class IssueCommandParserTests(unittest.TestCase):
     def test_documented_add_format_parses_verbatim(self):
         command = handler.parse_issue_command("Add product", ADD_BODY)
@@ -194,6 +198,9 @@ class IssueCommandIntegrationTests(unittest.TestCase):
         self.assertEqual([handler.CONFIG_PATH], repository.requested_paths)
         self.assertEqual(handler.CONFIG_PATH, repository.updates[0]["path"])
         self.assertEqual("Hot Wheels Test Car", repository.config["products"][0]["title"])
+        product_id = repository.config["products"][0]["id"]
+        self.assertTrue(product_id.startswith("prod_"))
+        self.assertEqual(37, len(product_id))
         self.assertEqual([{"state": "closed"}], issue.edits)
         self.assertIn("Added", issue.comments[-1])
 
@@ -308,6 +315,20 @@ class IssueCommandIntegrationTests(unittest.TestCase):
 
         self.assertEqual([], issue.comments)
         self.assertEqual([], issue.edits)
+
+    def test_repository_sha_conflict_is_surfaced_for_safe_retry(self):
+        repository = FakeRepository()
+        repository.update_error = FakeRepositoryConflict("sha changed")
+        issue = FakeIssue()
+
+        result = handler.handle_issue_event(
+            repository, issue, "Add product", ADD_BODY
+        )
+
+        self.assertEqual("conflict", result)
+        self.assertEqual([], issue.edits)
+        self.assertIn("changed while", issue.comments[-1])
+        self.assertIn("retry", issue.comments[-1])
 
     def test_duplicate_handler_copy_has_been_removed(self):
         self.assertFalse((ROOT / "hotwheels-monitor" / "scripts" / "issue_handler.py").exists())

@@ -21,13 +21,23 @@ from dotenv import load_dotenv
 from firstcry_scraper import CatalogSearchStatus, FirstCryScraper
 from stock_status import stock_emoji, stock_label
 from product_validation import ProductInputError, validate_pincode, validate_product
-from config_validation import ConfigValidationError, load_config_file, save_config_file
+from config_validation import ConfigValidationError
 from state_store import StateStoreError, create_state_store
 from watchlist_identity import (
     management_token,
-    new_product_id,
     product_state_key,
     resolve_management_token,
+)
+from watchlist_mutations import (
+    WatchlistMutationResult,
+    add_product,
+    change_product_pincode,
+    remove_product_by_id,
+)
+from watchlist_store import (
+    LocalWatchlistStore,
+    WatchlistConflictError,
+    WatchlistLockTimeout,
 )
 
 # Load environment variables
@@ -205,6 +215,7 @@ class HotWheelsBot:
         self.rate_limiter = SlidingWindowRateLimiter(rate_limit)
         self.denial_rate_limiter = SlidingWindowRateLimiter(3)
         self.scraper = FirstCryScraper()
+        self.watchlist_store = LocalWatchlistStore(CONFIG_FILE)
         self.products_cache = {}
         self.user_states = {}  # Track user interaction states
         self.pending_mutations = {}
@@ -221,11 +232,55 @@ class HotWheelsBot:
         
     def load_config(self):
         """Load configuration from YAML file"""
-        return load_config_file(CONFIG_FILE)
+        return self.watchlist_store.read().config
     
-    def save_config(self, config):
-        """Save configuration to YAML file"""
-        save_config_file(config, CONFIG_FILE)
+    def update_config(self, mutator, *, expected_revision=None):
+        """Apply one locked, atomic, optionally revision-checked mutation."""
+        return self.watchlist_store.update(
+            mutator, expected_revision=expected_revision
+        )
+
+    def add_validated_product(self, validated):
+        def mutate(config):
+            if len(config.get("products", [])) >= self.watchlist_limit:
+                return WatchlistMutationResult("limit")
+            return add_product(
+                config,
+                validated.title,
+                validated.url,
+                validated.pincode,
+            )
+
+        return self.update_config(mutate)[1]
+
+    def remove_confirmed_product(self, mutation):
+        def mutate(config):
+            current = next(
+                (
+                    product
+                    for product in config.get("products", [])
+                    if product.get("id") == mutation["product_id"]
+                ),
+                None,
+            )
+            if current is None:
+                return WatchlistMutationResult("missing")
+            current_snapshot = (
+                current["id"],
+                current.get("url"),
+                str(current.get("pincode")),
+                current.get("state_version", 0),
+            )
+            if current_snapshot != mutation["snapshot"]:
+                return WatchlistMutationResult("changed", product=current)
+            return remove_product_by_id(config, mutation["product_id"])
+
+        return self.update_config(mutate)[1]
+
+    def change_managed_pincode(self, product_id, pincode):
+        return self.update_config(
+            lambda config: change_product_pincode(config, product_id, pincode)
+        )[1]
 
     def cleanup_monitor_state(self, keys):
         """Remove exact obsolete monitor keys; reconciliation is the fallback."""
@@ -667,42 +722,29 @@ Choose an option below:
             await self.show_watchlist(query)
             return
 
-        async with self._config_mutation_lock:
-            config = await self.run_file_operation(self.load_config)
-            products = config.get("products", [])
-            current = next(
-                (
-                    product
-                    for product in products
-                    if product.get("id") == mutation["product_id"]
-                ),
-                None,
-            )
-            if current is not None:
-                current_snapshot = (
-                    current["id"],
-                    current.get("url"),
-                    str(current.get("pincode")),
-                    current.get("state_version", 0),
+        try:
+            async with self._config_mutation_lock:
+                result = await self.run_file_operation(
+                    self.remove_confirmed_product, mutation
                 )
-                if current_snapshot != mutation["snapshot"]:
-                    await self.recover_callback(
-                        query,
-                        "That item changed after this confirmation was created. Review it again.",
-                    )
-                    return
-            remaining = [
-                product for product in products
-                if product.get("id") != mutation["product_id"]
-            ]
-            if len(remaining) == len(products):
-                mutation["completed"] = True
-                await query.answer("This item was already removed.", show_alert=True)
-                await self.show_watchlist(query)
-                return
-
-            config["products"] = remaining
-            await self.run_file_operation(self.save_config, config)
+        except (WatchlistConflictError, WatchlistLockTimeout):
+            await query.answer(
+                "The watchlist changed concurrently. Reload it and retry.",
+                show_alert=True,
+            )
+            await self.show_watchlist(query)
+            return
+        if result.status == "changed":
+            await self.recover_callback(
+                query,
+                "That item changed after this confirmation was created. Review it again.",
+            )
+            return
+        if result.status == "missing":
+            mutation["completed"] = True
+            await query.answer("This item was already removed.", show_alert=True)
+            await self.show_watchlist(query)
+            return
         mutation["completed"] = True
         cleaned = await self.run_file_operation(
             self.cleanup_monitor_state, {mutation["state_key"]}
@@ -952,35 +994,26 @@ Choose an option below:
             await query.answer(f"❌ Cannot add product: {error}", show_alert=True)
             return
         
-        async with self._config_mutation_lock:
-            config = await self.run_file_operation(self.load_config)
-
-            existing = any(
-                p.get('url') == validated.url
-                and str(p.get('pincode')) == validated.pincode
-                for p in config['products']
-            )
-
-            if existing:
-                await query.answer("❌ Product already in watchlist!")
-                return
-
-            if len(config.get("products", [])) >= self.watchlist_limit:
-                await query.answer(
-                    f"❌ Watchlist limit reached ({self.watchlist_limit} products).",
-                    show_alert=True,
+        try:
+            async with self._config_mutation_lock:
+                result = await self.run_file_operation(
+                    self.add_validated_product, validated
                 )
-                return
+        except (WatchlistConflictError, WatchlistLockTimeout):
+            await query.answer(
+                "The watchlist changed concurrently. Please retry.", show_alert=True
+            )
+            return
 
-            new_product = {
-                'id': new_product_id(),
-                'title': validated.title,
-                'url': validated.url,
-                'pincode': validated.pincode
-            }
-
-            config['products'].append(new_product)
-            await self.run_file_operation(self.save_config, config)
+        if result.status == "duplicate":
+            await query.answer("❌ Product already in watchlist!")
+            return
+        if result.status == "limit":
+            await query.answer(
+                f"❌ Watchlist limit reached ({self.watchlist_limit} products).",
+                show_alert=True,
+            )
+            return
         
         await query.answer("✅ Added to watchlist!")
         
@@ -1099,56 +1132,45 @@ Choose an option below:
                 )
                 return
 
-            async with self._config_mutation_lock:
-                config = await self.run_file_operation(self.load_config)
-                product = next(
-                    (
-                        candidate
-                        for candidate in config.get("products", [])
-                        if candidate.get("id") == interaction["product_id"]
-                    ),
-                    None,
+            try:
+                async with self._config_mutation_lock:
+                    result = await self.run_file_operation(
+                        self.change_managed_pincode,
+                        interaction["product_id"],
+                        pincode,
+                    )
+            except (WatchlistConflictError, WatchlistLockTimeout):
+                await update.message.reply_text(
+                    "⚠️ The watchlist changed concurrently. Reload it and retry.",
+                    reply_markup=self.get_main_menu(),
                 )
-                if product is None:
-                    self.user_states.pop(user_id, None)
-                    await update.message.reply_text(
-                        "⚠️ That watchlist item no longer exists. Open the refreshed watchlist.",
-                        reply_markup=self.get_main_menu(),
-                    )
-                    return
+                return
 
-                if str(product.get("pincode")) == pincode:
-                    self.user_states.pop(user_id, None)
-                    await update.message.reply_text(
-                        f"ℹ️ The pincode is already **{pincode}**. Nothing was changed.",
-                        reply_markup=self.get_main_menu(),
-                        parse_mode="Markdown",
-                    )
-                    return
-
-                duplicate = any(
-                    candidate.get("id") != product["id"]
-                    and candidate.get("url") == product.get("url")
-                    and str(candidate.get("pincode")) == pincode
-                    for candidate in config.get("products", [])
+            if result.status == "missing":
+                self.user_states.pop(user_id, None)
+                await update.message.reply_text(
+                    "⚠️ That watchlist item no longer exists. Open the refreshed watchlist.",
+                    reply_markup=self.get_main_menu(),
                 )
-                if duplicate:
-                    self.user_states.pop(user_id, None)
-                    await update.message.reply_text(
-                        "⚠️ This product is already watched for that pincode. "
-                        "No duplicate was created.",
-                        reply_markup=self.get_main_menu(),
-                    )
-                    return
+                return
+            if result.status == "unchanged":
+                self.user_states.pop(user_id, None)
+                await update.message.reply_text(
+                    f"ℹ️ The pincode is already **{pincode}**. Nothing was changed.",
+                    reply_markup=self.get_main_menu(),
+                    parse_mode="Markdown",
+                )
+                return
+            if result.status == "duplicate":
+                self.user_states.pop(user_id, None)
+                await update.message.reply_text(
+                    "⚠️ This product is already watched for that pincode. "
+                    "No duplicate was created.",
+                    reply_markup=self.get_main_menu(),
+                )
+                return
 
-                updated_product = dict(product)
-                updated_product["pincode"] = pincode
-                updated_product["state_version"] = product.get("state_version", 0) + 1
-                config["products"] = [
-                    updated_product if candidate.get("id") == product["id"] else candidate
-                    for candidate in config["products"]
-                ]
-                await self.run_file_operation(self.save_config, config)
+            updated_product = result.product
             self.user_states.pop(user_id, None)
             cleaned = await self.run_file_operation(
                 self.cleanup_monitor_state, {interaction["old_state_key"]}
