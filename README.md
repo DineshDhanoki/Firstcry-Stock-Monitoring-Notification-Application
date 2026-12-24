@@ -320,6 +320,8 @@ watchlist or pincodes should not be public.
 Edit the intentionally empty `hotwheels-monitor/config.yaml` in your fork and
 commit only real, validated FirstCry product URLs and pincodes. Run
 `python scripts/check_config.py` from the repository root before committing.
+The scheduled monitor reports an empty watchlist as unhealthy and exits nonzero
+in CI; populate and validate it before enabling unattended runs.
 
 ### 3. Add repository secrets
 
@@ -418,6 +420,48 @@ choosing **Back to List** returns to the exact page you came from. **Settings**
 shows only safe operational limits—never tokens or credentials. If an old
 message contains an expired button, the bot explains that it is stale and
 offers a fresh recovery menu.
+
+The bot samples only the initial FirstCry category URL per pincode. It never
+requests speculative `&page=N` URLs. A transient transport failure or selected
+429/5xx response can retry that same URL once; permanent 4xx, parser, and
+programming failures do not retry. A server `Retry-After` is honored before a
+retry, and a delay above the local wait cap defers further calls on that scraper
+instance. A valid delay too large to represent blocks that instance without a
+sleep; a new process has no shared backoff state. Products in the sample are
+deduplicated by validated numeric ID. Image URLs are kept only when they
+resolve to HTTPS on FirstCry's domain.
+Every sampled list, including an apparent zero-product result or product cap,
+is labeled partial; challenge and unrecognized HTML remain unknown. The
+selectors and “No products found” wording have only synthetic coverage, so
+browsing cannot establish complete catalog coverage. A zero-product partial
+sample is cached as uncertain metadata, never as confirmed empty stock.
+Independent manual browser observation found that the base category URL and
+`&page=2` rendered the same first six products and 210-item count without a
+pincode; the page-two response also contained the same first product ID. The
+current page parameter may be ignored. The legitimate raw pagination mechanism
+is still unverified, and issue #20 remains open for review. The scraper's
+Retry-After deadline coordinates threads sharing one scraper instance; requests
+already admitted before a response and separate processes are outside it.
+FirstCry's published terms restrict automated agents; this local containment
+does not establish permission or an authorized complete catalog source.
+
+The bot keeps catalog metadata for 120 seconds in an in-memory cache of at
+most eight pincodes and 100 products per pincode. It displays the last update time, stale state, and partial
+coverage. Owner-only manual refreshes, including Retry, have a 30-second
+per-pincode cooldown. A failed refresh can retain the last good list only with
+a stale label. The cooldown survives invalidation and LRU eviction.
+Watchlist/config changes invalidate affected entries. Live stock checks remain
+separate from this metadata cache.
+An aggregate six-attempt-per-minute refresh limit applies across pincodes.
+Catalog product buttons are tied to a process-specific cache generation; old
+index-only buttons and buttons from reordered lists are rejected. External
+local config revision changes invalidate cached entries on browse. A timed-out
+or cancelled scrape holds its pincode lease until its worker finishes.
+A missing local config path clears catalog metadata and blocks browsing and
+path-backed cache commits until a valid config revision is observed.
+The revision check is atomic with writers using `LocalWatchlistStore` locks.
+A separate process writing the YAML directly can still change it between the
+revision read and cache commit; the next browse will detect its new revision.
 
 Retailer scraping and local configuration/state I/O run outside the async
 Telegram event loop, and the Telegram dispatcher processes a bounded number of
@@ -668,8 +712,24 @@ service. Important limitations include:
   time, which can temporarily break classification.
 - A successful alert does not reserve stock. Another buyer may complete
   checkout first.
+- The monitor does not verify price or MRP; check the product page before purchasing.
 - Network failures, challenge pages, and ambiguous content are reported as
   `unknown`; they are not availability evidence.
+- Product requests reuse one session per run and retry transient 429,
+  500/502/503/504 and timeouts at most three times with capped jitter and
+  bounded `Retry-After`, including after an exhausted final attempt before
+  another product is checked. An overflowing valid delay defers the rest of
+  that run without sleeping or retrying; backoff does not persist across runs.
+  Permanent 4xx responses do not retry. The monitor
+  logs checked, in-stock, out-of-stock, unknown, unattempted and total
+  classified counts; CI exits nonzero below a 50% known-classification
+  threshold or when the watchlist is empty. An empty run leaves saved state
+  intact and reports that the watchlist needs a validated product. The
+  in-process 480-second request/wait budget is cooperative, not a hard local
+  wall-clock cap; blocking requests, state I/O and notification delivery may
+  exceed it. The workflow has a separate 10-minute job timeout. If a valid
+  `Retry-After` exceeds the allowed wait or remaining budget, the run stops
+  further retailer requests and exits unhealthy.
 - Notification delivery is at-least-once, not mathematically exactly-once. A
   hard crash after a provider accepts a message but before state persistence
   may produce a retry.

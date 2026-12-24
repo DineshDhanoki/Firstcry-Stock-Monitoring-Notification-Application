@@ -1,11 +1,16 @@
 import asyncio
+import contextlib
 import importlib.util
+import io
 import sys
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,18 +33,23 @@ class FakeSession:
 
 
 class FakeResponse:
-    def __init__(self, text="EMPTY"):
+    def __init__(self, text="EMPTY", status=200, headers=None):
         self.text = text
-        self.status_code = 200
-        self.headers = {}
+        self.status_code = status
+        self.headers = headers or {}
 
     def raise_for_status(self):
         return None
 
 
 class FakeLink:
+    def __init__(self, product_id="123", slug="real-product"):
+        self.product_id = product_id
+        self.slug = slug
+        self.parents = ()
+
     def get(self, name, default=""):
-        return "/hotwheels/real-product/123/product-detail" if name == "href" else default
+        return f"/hotwheels/{self.slug}/{self.product_id}/product-detail" if name == "href" else default
 
     def get_text(self, strip=False):
         return "Hot Wheels Real Product"
@@ -50,11 +60,17 @@ class FakeSoup:
         self.text = text
 
     def select(self, _selector):
+        if self.text == "MIXED" and _selector == 'div[class*="li_cont"]':
+            return [object(), object()]
+        if self.text == "SPLIT" and _selector in (
+            'div[class*="li_cont"]', 'div[class*="product"]'
+        ):
+            return [object()]
         return []
 
     def find_all(self, name, href=False):
-        if self.text == "LINK" and name == "a" and href:
-            return [FakeLink()]
+        if "LINK:" in self.text and name == "a" and href:
+            return [FakeLink(*item.split("/")) for item in self.text.split("LINK:", 1)[1].split(",")]
         return []
 
     def get_text(self, _separator=" ", strip=False):
@@ -100,6 +116,7 @@ class CatalogSearchTests(unittest.TestCase):
         self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
         self.assertEqual([], result.products)
         self.assertEqual(scraper_module.CATALOG_UNAVAILABLE_MESSAGE, result.error)
+        self.assertEqual(1, scraper.session.get.call_count)
         self.assertFalse(hasattr(scraper, "_create_sample_products"))
 
     def test_parser_failure_returns_unavailable_without_products(self):
@@ -114,37 +131,296 @@ class CatalogSearchTests(unittest.TestCase):
 
         self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
         self.assertEqual([], result.products)
+        self.assertEqual(1, scraper.session.get.call_count)
 
-    def test_loaded_empty_page_is_distinct_from_unavailable(self):
+    def test_generic_empty_marker_does_not_verify_catalog_coverage(self):
         scraper = scraper_module.FirstCryScraper()
-        scraper.session.get = Mock(return_value=FakeResponse("EMPTY"))
+        scraper.session.get = Mock(return_value=FakeResponse("No products found"))
 
         result = scraper.search_hotwheels(max_pages=1)
 
-        self.assertEqual(scraper_module.CatalogSearchStatus.EMPTY, result.status)
+        self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
         self.assertEqual([], result.products)
-        self.assertIsNone(result.error)
+        self.assertEqual("reported_empty_page", result.stop_reason)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(1, scraper.session.get.call_count)
 
     def test_real_page_link_is_returned_without_sample_substitution(self):
         scraper = scraper_module.FirstCryScraper()
-        scraper.session.get = Mock(return_value=FakeResponse("LINK"))
+        scraper.session.get = Mock(return_value=FakeResponse("LINK:123"))
 
         result = scraper.search_hotwheels(max_pages=1)
 
-        self.assertEqual(scraper_module.CatalogSearchStatus.SUCCESS, result.status)
+        self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
         self.assertEqual(1, len(result.products))
         self.assertEqual("https://www.firstcry.com/hotwheels/real-product/123/product-detail", result.products[0]["url"])
         self.assertFalse(result.products[0]["id"].startswith("sample"))
         self.assertEqual("unknown", result.products[0]["stock_status"])
+        self.assertEqual("123", result.products[0]["id"])
 
-    def test_setup_failure_returns_unavailable_without_products(self):
+    def test_default_and_large_page_limit_make_only_one_initial_request(self):
+        for options in ({}, {"max_pages": 999}):
+            with self.subTest(options=options):
+                scraper = scraper_module.FirstCryScraper()
+                scraper.session.get = Mock(side_effect=[FakeResponse("LINK:123"),
+                                                        FakeResponse("LINK:456")])
+                result = scraper.search_hotwheels(**options)
+                self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
+                self.assertEqual(["123"], [item["id"] for item in result.products])
+                self.assertEqual(1, result.pages_scanned)
+                self.assertEqual("page_limit", result.stop_reason)
+                self.assertEqual(1, scraper.session.get.call_count)
+                self.assertNotIn("&page=", scraper.session.get.call_args.args[0])
+
+    def test_one_sample_deduplicates_numeric_ids(self):
         scraper = scraper_module.FirstCryScraper()
-        scraper.session.cookies.set = Mock(side_effect=RuntimeError("cookie failure"))
+        scraper.session.get = Mock(return_value=FakeResponse("LINK:123/first,123/renamed,456/new"))
 
-        result = scraper.search_hotwheels(max_pages=1)
+        result = scraper.search_hotwheels()
+
+        self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
+        self.assertEqual(["123", "456"], [item["id"] for item in result.products])
+        self.assertEqual(1, scraper.session.get.call_count)
+
+    def test_permanent_4xx_and_programming_errors_do_not_retry(self):
+        for response in (FakeResponse("forbidden", status=403),
+                         RuntimeError("programming error")):
+            with self.subTest(response=response):
+                scraper = scraper_module.FirstCryScraper()
+                scraper.session.get = Mock(side_effect=[response, FakeResponse("LINK:123")])
+                result = scraper.search_hotwheels(max_pages=5)
+                self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
+                self.assertEqual(1, scraper.session.get.call_count)
+
+    def test_transient_transport_failure_retries_once(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(side_effect=[
+            TimeoutError("timeout"), FakeResponse("LINK:123"),
+        ])
+        with patch.object(scraper_module.time, "sleep") as sleep:
+            result = scraper.search_hotwheels()
+        self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
+        self.assertEqual(["123"], [item["id"] for item in result.products])
+        self.assertEqual(2, scraper.session.get.call_count)
+        sleep.assert_called_once_with(0.5)
+
+    def test_transient_transport_exhaustion_stops_after_two_attempts(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(side_effect=[TimeoutError("first"),
+                                                ConnectionError("second"),
+                                                FakeResponse("LINK:123")])
+        with patch.object(scraper_module.time, "sleep") as sleep:
+            result = scraper.search_hotwheels()
+        self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
+        self.assertEqual(2, scraper.session.get.call_count)
+        sleep.assert_called_once_with(0.5)
+
+    def test_transient_status_is_bounded_and_retry_after_blocks_early_call(self):
+        scraper = scraper_module.FirstCryScraper()
+        now = [100.0]
+        sleeps = []
+        scraper.session.get = Mock(side_effect=[
+            FakeResponse("busy", status=429, headers={"Retry-After": "9"}),
+            FakeResponse("LINK:123"),
+        ])
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+        with patch.object(scraper_module.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(scraper_module.time, "sleep", side_effect=sleep):
+            result = scraper.search_hotwheels()
+        self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
+        self.assertEqual([9], sleeps)
+        self.assertEqual(2, scraper.session.get.call_count)
+        scraper.session.get.reset_mock(side_effect=True)
+        scraper.session.get.side_effect = [FakeResponse("busy", status=429,
+                                                        headers={"Retry-After": "60"}),
+                                           FakeResponse("LINK:456")]
+        with patch.object(scraper_module.time, "monotonic", side_effect=lambda: now[0]):
+            result = scraper.search_hotwheels()
+            self.assertEqual("server_backoff", result.stop_reason)
+            self.assertEqual(1, scraper.session.get.call_count)
+            self.assertEqual("server_backoff", scraper.search_hotwheels().stop_reason)
+            self.assertEqual(1, scraper.session.get.call_count)
+
+    def test_concurrent_retry_after_keeps_longest_deadline_for_later_call(self):
+        scraper = scraper_module.FirstCryScraper()
+        now = [100.0]
+        barrier = threading.Barrier(2)
+        guard = threading.Lock()
+        issued = [0]
+
+        def get(*_args, **_kwargs):
+            with guard:
+                index = issued[0]
+                issued[0] += 1
+            barrier.wait(timeout=1)
+            return FakeResponse("busy", status=(429 if index == 0 else 503),
+                                headers={"Retry-After": ("5" if index == 0 else "9")})
+
+        scraper.session.get = Mock(side_effect=get)
+        with patch.object(scraper_module.time, "monotonic", side_effect=lambda: now[0]):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(scraper.search_hotwheels) for _ in range(2)]
+                self.assertTrue(all(future.result(timeout=2).status ==
+                                    scraper_module.CatalogSearchStatus.UNAVAILABLE
+                                    for future in futures))
+            self.assertEqual(2, issued[0])
+            self.assertEqual(109, scraper._catalog_retry_not_before)
+            now[0] = 106
+            self.assertEqual("server_backoff", scraper.search_hotwheels().stop_reason)
+            self.assertEqual(2, issued[0])
+            now[0] = 109
+            scraper.session.get = Mock(return_value=FakeResponse("LINK:789"))
+            self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL,
+                             scraper.search_hotwheels().status)
+            self.assertEqual(1, scraper.session.get.call_count)
+
+    def test_http_date_retry_after_is_minimum_and_above_cap_defers(self):
+        fixed = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        self.assertEqual(9, scraper_module.catalog_retry_after_seconds(
+            "Wed, 01 Jan 2025 00:00:09 GMT", now=fixed))
+        for header, expected_calls, expected_sleeps in (
+            ("Wed, 01 Jan 2025 00:00:09 GMT", 2, [9]),
+            ("Wed, 01 Jan 2025 00:00:11 GMT", 1, []),
+        ):
+            with self.subTest(header=header):
+                scraper = scraper_module.FirstCryScraper()
+                now = [100.0]
+                sleeps = []
+                scraper.session.get = Mock(side_effect=[
+                    FakeResponse("busy", status=503, headers={"Retry-After": header}),
+                    FakeResponse("LINK:123"),
+                ])
+                def sleep(seconds):
+                    sleeps.append(seconds)
+                    now[0] += seconds
+                with patch.object(scraper_module, "datetime",
+                                  SimpleNamespace(now=lambda _tz: fixed)), \
+                     patch.object(scraper_module.time, "monotonic",
+                                  side_effect=lambda: now[0]), \
+                     patch.object(scraper_module.time, "sleep", side_effect=sleep):
+                    result = scraper.search_hotwheels()
+                self.assertEqual(expected_calls, scraper.session.get.call_count)
+                self.assertEqual(expected_sleeps, sleeps)
+                self.assertEqual(
+                    scraper_module.CatalogSearchStatus.PARTIAL if expected_calls == 2
+                    else scraper_module.CatalogSearchStatus.UNAVAILABLE,
+                    result.status,
+                )
+
+    def test_overflowing_valid_retry_after_blocks_later_calls_without_sleep(self):
+        scraper = scraper_module.FirstCryScraper()
+        huge = "9" * 400
+        self.assertEqual(float("inf"),
+                         scraper_module.catalog_retry_after_seconds(huge))
+        self.assertIsNone(scraper_module.catalog_retry_after_seconds("Infinity"))
+        scraper.session.get = Mock(side_effect=[
+            FakeResponse("busy", status=429, headers={"Retry-After": huge}),
+            FakeResponse("LINK:123"),
+        ])
+        with patch.object(scraper_module.time, "monotonic", return_value=100), \
+             patch.object(scraper_module.time, "sleep") as sleep:
+            first = scraper.search_hotwheels()
+            second = scraper.search_hotwheels()
+        self.assertEqual("server_backoff", first.stop_reason)
+        self.assertEqual("server_backoff", second.stop_reason)
+        self.assertEqual(1, scraper.session.get.call_count)
+        sleep.assert_not_called()
+
+    def test_mixed_valid_and_malformed_containers_remain_partial(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(return_value=FakeResponse("MIXED"))
+        valid = {
+            "id": "123", "title": "Hot Wheels Car",
+            "url": "https://www.firstcry.com/hot-wheels/car/123/product-detail",
+        }
+        scraper._extract_product_info = Mock(side_effect=[valid, None])
+
+        result = scraper.search_hotwheels()
+
+        self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
+        self.assertEqual(["123"], [item["id"] for item in result.products])
+        self.assertTrue(result.skipped_candidates)
+        self.assertEqual(1, scraper.session.get.call_count)
+
+    def test_candidate_groups_are_both_inspected(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(side_effect=[
+            FakeResponse("SPLIT"),
+        ])
+        valid = {
+            "id": "123", "title": "Hot Wheels Car",
+            "url": "https://www.firstcry.com/hot-wheels/car/123/product-detail",
+        }
+        scraper._extract_product_info = Mock(side_effect=[valid, None])
+
+        result = scraper.search_hotwheels()
+
+        self.assertEqual(scraper_module.CatalogSearchStatus.PARTIAL, result.status)
+        self.assertTrue(result.skipped_candidates)
+        self.assertEqual(2, scraper._extract_product_info.call_count)
+
+    def test_unexpected_or_challenge_html_is_not_verified_empty(self):
+        for html in ("<h1>Unexpected layout</h1>",
+                     "<h1>Verify you are human</h1>",
+                     "Verify you are human LINK:123"):
+            with self.subTest(html=html):
+                scraper = scraper_module.FirstCryScraper()
+                scraper.session.get = Mock(return_value=FakeResponse(html))
+                result = scraper.search_hotwheels(max_pages=3)
+                self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
+                self.assertEqual("unrecognized_page", result.stop_reason)
+                self.assertEqual(1, scraper.session.get.call_count)
+
+    def test_sample_extraction_failure_is_unknown_without_retry(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock(side_effect=[FakeResponse("BROKEN"), FakeResponse("LINK:123")])
+        scraper._extract_catalog_page = Mock(side_effect=ValueError("selector drift"))
+
+        result = scraper.search_hotwheels(max_pages=2)
 
         self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
         self.assertEqual([], result.products)
+        self.assertEqual(1, scraper.session.get.call_count)
+
+    def test_invalid_page_limit_makes_no_request(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock()
+
+        for limit in (0, -1, True, "3"):
+            with self.subTest(limit=limit):
+                result = scraper.search_hotwheels(max_pages=limit)
+                self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
+        scraper.session.get.assert_not_called()
+
+    def test_invalid_pincode_returns_unavailable_without_request(self):
+        scraper = scraper_module.FirstCryScraper()
+        scraper.session.get = Mock()
+
+        result = scraper.search_hotwheels(pincode="bad")
+
+        self.assertEqual(scraper_module.CatalogSearchStatus.UNAVAILABLE, result.status)
+        self.assertEqual([], result.products)
+        scraper.session.get.assert_not_called()
+
+    def test_scraper_and_pincode_demo_call_single_sample_default(self):
+        partial = scraper_module.CatalogSearchResult(
+            scraper_module.CatalogSearchStatus.PARTIAL, [],
+            scraper_module.CATALOG_PARTIAL_MESSAGE, 1, "reported_empty_page")
+        with patch.object(scraper_module, "FirstCryScraper") as scraper_class, \
+             contextlib.redirect_stdout(io.StringIO()):
+            scraper_class.return_value.search_hotwheels.return_value = partial
+            scraper_module.main()
+            scraper_class.return_value.search_hotwheels.assert_called_once_with(
+                pincode="400001")
+        demo = load_module("test_pincode_single_sample_under_test", APP / "test_pincode.py")
+        with patch.object(demo, "FirstCryScraper") as scraper_class, \
+             contextlib.redirect_stdout(io.StringIO()):
+            scraper_class.return_value.search_hotwheels.return_value = partial
+            demo.test_pincode()
+            scraper_class.return_value.search_hotwheels.assert_called_once_with(
+                pincode="401209")
 
 
 class ProductDetailStockTests(unittest.TestCase):
@@ -202,9 +478,12 @@ telegram_ext_stub.ContextTypes = SimpleNamespace(DEFAULT_TYPE=object)
 
 dotenv_stub = types.ModuleType("dotenv")
 dotenv_stub.load_dotenv = lambda: None
-yaml_stub = types.ModuleType("yaml")
-yaml_stub.safe_load = lambda _handle: {}
-yaml_stub.safe_dump = lambda *_args, **_kwargs: None
+try:
+    import yaml as yaml_stub
+except ImportError:
+    yaml_stub = types.ModuleType("yaml")
+    yaml_stub.safe_load = lambda _handle: {}
+    yaml_stub.safe_dump = lambda *_args, **_kwargs: None
 
 sys.modules.setdefault("telegram", telegram_stub)
 sys.modules.setdefault("telegram.ext", telegram_ext_stub)
@@ -228,6 +507,7 @@ class FakeQuery:
 class TelegramCatalogFailureTests(unittest.TestCase):
     def test_unavailable_catalog_is_not_cached_and_offers_retry(self):
         bot = telegram_bot_module.HotWheelsBot()
+        bot.watchlist_store = SimpleNamespace(path=None)  # Synthetic, in-memory catalog case.
         bot.scraper = SimpleNamespace(
             search_hotwheels=lambda **_kwargs: scraper_module.CatalogSearchResult(
                 scraper_module.CatalogSearchStatus.UNAVAILABLE,
@@ -240,12 +520,13 @@ class TelegramCatalogFailureTests(unittest.TestCase):
 
         self.assertEqual({}, bot.products_cache)
         final_edit = query.edits[-1]
-        self.assertIn("temporarily unavailable", final_edit["text"])
+        self.assertIn("could not be verified", final_edit["text"])
         retry_button = final_edit["reply_markup"].inline_keyboard[0][0]
-        self.assertEqual("list:400001:0", retry_button.callback_data)
+        self.assertEqual("catalog-retry:400001", retry_button.callback_data)
 
-    def test_successful_empty_catalog_is_reported_as_empty_not_failure(self):
+    def test_empty_result_does_not_claim_full_coverage(self):
         bot = telegram_bot_module.HotWheelsBot()
+        bot.watchlist_store = SimpleNamespace(path=None)  # Synthetic, in-memory catalog case.
         bot.scraper = SimpleNamespace(
             search_hotwheels=lambda **_kwargs: scraper_module.CatalogSearchResult(
                 scraper_module.CatalogSearchStatus.EMPTY
@@ -256,7 +537,7 @@ class TelegramCatalogFailureTests(unittest.TestCase):
         asyncio.run(bot.show_hotwheels_list(query, "400001"))
 
         self.assertEqual({}, bot.products_cache)
-        self.assertIn("catalog loaded successfully", query.edits[-1]["text"])
+        self.assertIn("Catalog metadata unavailable", query.edits[-1]["text"])
 
 
 if __name__ == "__main__":

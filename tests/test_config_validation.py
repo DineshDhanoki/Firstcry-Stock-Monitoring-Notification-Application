@@ -170,7 +170,7 @@ class ConfigValidationTests(unittest.TestCase):
 
     def test_ci_runs_the_committed_configuration_check(self):
         workflow = (ROOT / ".github" / "workflows" / "secret-scan.yml").read_text()
-        self.assertIn("python -m pip install PyYAML==6.0.5", workflow)
+        self.assertIn("python -m pip install --require-hashes -r requirements.lock", workflow)
         self.assertIn("python scripts/check_config.py", workflow)
 
     def test_check_command_migrate_writes_versioned_config(self):

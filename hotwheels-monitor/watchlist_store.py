@@ -92,6 +92,18 @@ class LocalWatchlistStore:
         config, _migrated = parse_config_bytes(raw)
         return WatchlistSnapshot(config, _revision(raw))
 
+    def apply_if_revision(self, expected_revision, operation):
+        """Run a short local operation only while the config revision matches.
+
+        This uses the same cross-process lock as update(), so a cooperating
+        writer cannot change the config between the check and the operation.
+        """
+        with self._locked():
+            snapshot = self.read()
+            if snapshot.revision != expected_revision:
+                return False, snapshot.revision
+            return bool(operation()), snapshot.revision
+
     @contextmanager
     def _locked(self):
         deadline = time.monotonic() + self.lock_timeout

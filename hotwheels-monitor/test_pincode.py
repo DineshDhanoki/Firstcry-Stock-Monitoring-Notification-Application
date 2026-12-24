@@ -10,13 +10,13 @@ def test_pincode():
     scraper = FirstCryScraper()
     
     print("🔍 Testing pincode 401209...")
-    result = scraper.search_hotwheels(pincode="401209", max_pages=1)
+    result = scraper.search_hotwheels(pincode="401209")
     products = result.products
     
     if result.status == CatalogSearchStatus.UNAVAILABLE:
         print(f"❌ {result.error}")
     elif products:
-        print(f"✅ Found {len(products)} products for pincode 401209:")
+        print(f"⚠️ {len(products)} products sampled for pincode 401209; catalog coverage is partial:")
         for i, product in enumerate(products[:3], 1):  # Show first 3
             stock_status = f"{stock_emoji(product.get('stock_status'))} {stock_label(product.get('stock_status'))}"
             print(f"{i}. {product['title']}")
@@ -24,7 +24,7 @@ def test_pincode():
             print(f"   Status: {stock_status}")
             print()
     else:
-        print("❌ No products found for pincode 401209")
+        print("⚠️ No products confirmed in this one sample; catalog coverage is partial.")
 
 if __name__ == "__main__":
     test_pincode()

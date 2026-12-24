@@ -7,7 +7,7 @@ It runs automatically every 15 minutes using **GitHub Actions**, so it works eve
 
 ## 🚀 Features
 - **🤖 Interactive Telegram Bot** - Browse and add products directly in Telegram
-- **🔍 Complete HotWheels Catalog** - View all HotWheels products from FirstCry
+- **🔍 Partial HotWheels Catalog Sample** - Browse products found in one initial category sample
 - **📱 Telegram Menu Interface** - No more terminal commands needed
 - **🔔 Smart Notifications** - Get notified when products are back in stock
 - **📍 Pincode Support** - Check availability for your location
@@ -121,6 +121,53 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
    the bot shows an explanation and a fresh main menu instead of silently doing
    nothing.
 
+   Catalog search samples only the initial retailer category URL. It does not
+   request speculative `&page=N` URLs. Transient transport failures or selected
+   429/5xx responses can retry that same URL once; permanent 4xx, parser and
+   programming errors do not retry. `Retry-After` sets a minimum delay; longer
+   delays defer calls rather than being shortened to the local wait cap.
+   A valid delay too large to represent blocks that scraper instance without
+   sleeping; separate processes have no shared backoff state. Image URLs are
+   kept only when they resolve to HTTPS on FirstCry's domain.
+   Products in the sample are deduplicated by numeric ID in their validated
+   detail URLs. Every sampled list, including apparent zero products or a
+   product cap, is partial. Unrecognized or challenge HTML remains unknown.
+   Zero-product partial samples stay labeled uncertain in cache and UI.
+   Selectors and empty-page wording have only synthetic test coverage, not live
+   DOM validation, so the list cannot guarantee all products were found.
+   Independent manual browser observation found that the category URL and the
+   same URL with `&page=2` rendered the same first six products and a 210-item
+   count without a pincode. The page-two response also contained the same
+   first product ID. This suggests the parameter may be ignored; rendered UI
+   and one response ID do not establish the raw pagination mechanism. Catalog
+   pagination remains unverified. The Retry-After deadline coordinates threads
+   sharing one scraper instance; already-admitted requests and other processes
+   are outside that coordination.
+   FirstCry's published terms restrict automated agents; this containment does
+   not establish permission or an authorized complete catalog source.
+
+   Catalog **metadata** is cached in memory per pincode for 120 seconds, with
+   at most eight pincode entries and 100 products per entry (least recently
+   used eviction). The bot shows
+   the last update time in UTC, whether an entry is stale, and its partial
+   coverage. Manual refresh, including Retry, is limited to one attempt per
+   pincode every 30 seconds and still requires the authorized owner. Expired
+   entries are refreshed on browse; a failed refresh may show the last good
+   metadata only with a stale label. The cooldown survives invalidation and
+   LRU eviction. Watchlist/config changes invalidate affected entries. Stock
+   is checked separately on product details and by the
+   monitor; cached catalog metadata is never a live stock assertion.
+   A six-attempt-per-minute aggregate limit also applies across pincodes.
+   Product and Add buttons carry a generation bound to the current process and
+   cache entry; old index-only or reordered-list buttons are rejected. The bot
+   checks the on-disk config revision when browsing and invalidates the cache
+   after an external edit. A missing config path clears metadata and blocks
+   browsing and path-backed commits until a valid revision is observed. A
+   timed-out or cancelled refresh keeps its pincode lease until the underlying
+   worker actually finishes. The revision check is atomic with writers using
+   `LocalWatchlistStore` locks; direct YAML writes by another process can race
+   between revision read and cache commit until the next browse detects them.
+
    Slow synchronous FirstCry calls run in a bounded worker pool rather than on
    the Telegram event loop, while the dispatcher handles a bounded number of
    updates concurrently. The bot remains responsive, refuses excess
@@ -226,6 +273,23 @@ is implemented.
 - A real `.env` file must never be committed. If one is exposed, rotate every
   included credential immediately; removing the commit alone is insufficient.
 - FirstCry may rate-limit scraping if abused. Default is every 15 minutes.
+- Scheduled product checks reuse one HTTP session per run. Transient 429,
+  500/502/503/504 and connection timeouts receive at most three attempts with
+  capped exponential jitter; `Retry-After` is honored up to 10 seconds,
+  including on an exhausted final attempt before another product is checked.
+  An overflowing valid delay defers the rest of that run without sleeping or
+  retrying; backoff does not persist across runs.
+  Permanent 4xx responses do not retry. The monitor reports configured,
+  checked, in-stock, out-of-stock, unknown, unattempted and total classified
+  counts. CI exits nonzero when fewer than half of configured products receive
+  a known stock classification or when no products are configured.
+  If a valid `Retry-After` exceeds the allowed 10-second wait or remaining run
+  budget, the run stops further retailer requests and exits unhealthy. An
+  empty watchlist makes no requests, preserves saved state, and reports that
+  `config.yaml` needs at least one validated product before scheduled use.
+  The 480-second in-process request/wait budget is cooperative, not a hard
+  local wall-clock cap: blocking requests, state I/O and notification delivery
+  may exceed it. The workflow has a separate 10-minute job timeout.
 
 ---
 
