@@ -20,7 +20,7 @@ MAX_PRODUCTS = 500
 MAX_DELAY_SECONDS = 3_600
 
 
-@dataclass(frozen=True)
+@dataclass
 class ConfigValidationError(ValueError):
     errors: tuple[str, ...]
 

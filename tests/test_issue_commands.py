@@ -36,9 +36,12 @@ handler = load_module("issue_handler_under_test", ROOT / "scripts" / "issue_hand
 # The repository CI intentionally runs tests without installing application
 # dependencies. JSON is valid YAML, so this deterministic codec isolates the
 # command and repository integration behavior from a third-party parser.
-handler.yaml.safe_load = lambda value: json.loads(value)
-handler.yaml.safe_dump = lambda value, sort_keys=False: json.dumps(
-    value, indent=2, sort_keys=sort_keys
+handler.yaml = SimpleNamespace(
+    safe_load=lambda value: json.loads(value),
+    safe_dump=lambda value, sort_keys=False: json.dumps(
+        value, indent=2, sort_keys=sort_keys
+    ),
+    YAMLError=getattr(yaml_stub, "YAMLError", ValueError),
 )
 
 _secure_handle_issue_event = handler.handle_issue_event

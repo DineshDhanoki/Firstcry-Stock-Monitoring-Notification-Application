@@ -1,4 +1,7 @@
-import requests, os, time, logging, argparse
+import requests, os, time, logging, argparse, random, math
+from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
@@ -18,7 +21,38 @@ CONFIG_FILE = "config.yaml"
 STATE_FILE = "state.json"
 RETRY_BASE_SECONDS = 60
 RETRY_MAX_SECONDS = 3600
+FETCH_ATTEMPTS = 3
+FETCH_BACKOFF_MAX_SECONDS = 10
+RUN_DEADLINE_SECONDS = 480
+MIN_CHECK_SUCCESS_RATIO = 0.5
+RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
+TRANSIENT_REQUEST_ERRORS = (
+    TimeoutError,
+    ConnectionError,
+    getattr(getattr(requests, "exceptions", None), "Timeout", TimeoutError),
+    getattr(getattr(requests, "exceptions", None), "ConnectionError", ConnectionError),
+)
 _state_store = None
+
+
+@dataclass(frozen=True)
+class MonitorHealth:
+    checked: int
+    succeeded: int
+    unknown: int
+    not_checked: int
+    healthy: bool
+    deferred: bool = False
+    in_stock: int = 0
+    out_of_stock: int = 0
+
+    @property
+    def unattempted(self):
+        return self.not_checked
+
+
+class RetailerBackoffRequired(RuntimeError):
+    """The retailer requested a pause longer than this run can honor."""
 
 # ---------- Helpers ----------
 def load_yaml(path=CONFIG_FILE):
@@ -94,19 +128,109 @@ def send_whatsapp(cfg, message):
         return False
 
 # ---------- Scraper ----------
-def fetch_html(url, pincode):
+def retry_after_seconds(value, now=None):
+    """Parse Retry-After without shortening a valid overflowing delta."""
+    if value is None:
+        return None
+    try:
+        numeric = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        try:
+            target = parsedate_to_datetime(str(value))
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            seconds = (target - (now or utc_now())).total_seconds()
+        except (TypeError, ValueError, IndexError):
+            return None
+    else:
+        if not numeric.is_finite():
+            return None
+        try:
+            seconds = float(numeric)
+        except OverflowError:
+            seconds = math.inf
+        if math.isinf(seconds):
+            return math.inf
+        if Decimal.from_float(seconds) < numeric:
+            seconds = math.nextafter(seconds, math.inf)
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
+
+def fetch_retry_delay(attempt, retry_after=None, jitter=None):
+    """Cap exponential delay and jitter; honor Retry-After within that cap."""
+    base = retry_after_seconds(retry_after)
+    if base is None:
+        base = min(FETCH_BACKOFF_MAX_SECONDS, 2 ** attempt)
+    unit = random.random() if jitter is None else jitter()
+    return min(FETCH_BACKOFF_MAX_SECONDS, base + min(1.0, max(0.0, unit)) * 0.25)
+
+
+def fetch_html(url, pincode, *, session=None, deadline=None, sleep=None, jitter=None):
+    """Fetch through one configured session with bounded transient retries."""
     try:
         validated = validate_product("Watchlist product", url, pincode)
-        cookies = {"FC_PINCODE": validated.pincode}
-        r = safe_firstcry_get(
-            requests, validated.url, headers={"User-Agent": "Mozilla/5.0"},
-            cookies=cookies, timeout=15,
-        )
-        r.raise_for_status()
-        return r.text
-    except Exception as e:
-        logging.warning("Failed to fetch %s: %s", url, e)
+    except ProductInputError as error:
+        logging.warning("Product request rejected: %s", error)
         return None
+    client = session or requests
+    sleep = sleep or time.sleep
+    deadline = deadline if deadline is not None else time.monotonic() + 40
+    cookies = {"FC_PINCODE": validated.pincode}
+    for attempt in range(FETCH_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logging.warning("Product request deadline reached; not checked")
+            return None
+        retry_after = None
+        requested_wait = None
+        try:
+            response = safe_firstcry_get(
+                client, validated.url, headers={"User-Agent": "Mozilla/5.0"},
+                cookies=cookies, timeout=min(10, remaining), max_redirects=1,
+            )
+            status = getattr(response, "status_code", 200)
+            if status in RETRYABLE_HTTP_STATUSES:
+                retry_after = getattr(response, "headers", {}).get("Retry-After")
+                requested_wait = retry_after_seconds(retry_after)
+                if (requested_wait is not None and
+                        (requested_wait > FETCH_BACKOFF_MAX_SECONDS or
+                         requested_wait >= deadline - time.monotonic())):
+                    raise RetailerBackoffRequired(
+                        "Retailer Retry-After exceeds this run's bounded wait"
+                    )
+                logging.warning("Transient product HTTP %s on attempt %s", status, attempt + 1)
+            elif 400 <= status < 500:
+                logging.warning("Permanent product HTTP %s; not checked", status)
+                return None
+            else:
+                response.raise_for_status()
+                return response.text
+        except RetailerBackoffRequired:
+            raise
+        except TRANSIENT_REQUEST_ERRORS as error:
+            logging.warning("Transient product request failure on attempt %s: %s", attempt + 1, type(error).__name__)
+        except Exception as error:
+            logging.warning("Product request failed without retry: %s", type(error).__name__)
+            return None
+        if attempt + 1 == FETCH_ATTEMPTS:
+            # An exhausted retryable response still sets the minimum delay
+            # before any other product may be requested in this run.
+            if requested_wait is not None and requested_wait > 0:
+                if requested_wait >= deadline - time.monotonic():
+                    raise RetailerBackoffRequired(
+                        "Retailer Retry-After exceeds this run's bounded wait"
+                    )
+                sleep(requested_wait)
+            break
+        delay = fetch_retry_delay(attempt, retry_after, jitter)
+        if delay >= deadline - time.monotonic():
+            logging.warning("Product retry deadline reached; not checked")
+            return None
+        sleep(delay)
+    logging.warning("Product request retries exhausted; not checked")
+    return None
 
 def check_stock(html):
     """Return the shared tri-state classification for product HTML."""
@@ -202,18 +326,48 @@ def notification_channels(
         channels["whatsapp"] = lambda: send_whatsapp(whatsapp_cfg, message)
     return channels
 
+
+def pause_between_checks(delay, deadline):
+    """Never sleep past the remaining monitor-run budget."""
+    time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+
+
+def summarize_monitor_health(total, checked, in_stock, out_of_stock, unknown, deferred):
+    """Report classified outcomes and fail closed when no product was checked."""
+    succeeded = in_stock + out_of_stock
+    unattempted = total - checked
+    healthy = (total > 0 and not deferred and
+               succeeded / total >= MIN_CHECK_SUCCESS_RATIO)
+    logging.info(
+        "Monitor health: configured=%s checked=%s in_stock=%s out_of_stock=%s "
+        "unknown=%s unattempted=%s classified=%s",
+        total, checked, in_stock, out_of_stock, unknown, unattempted, succeeded,
+    )
+    if total == 0:
+        logging.error(
+            "No products configured in %s; add at least one validated product "
+            "before scheduled monitoring. No stock checks ran; saved state was preserved.",
+            CONFIG_FILE,
+        )
+    elif checked == 0:
+        logging.error(
+            "No product checks ran before the monitor deadline; review the run "
+            "budget and configuration before the next scheduled run."
+        )
+    elif not healthy:
+        logging.error("Monitor health below %.0f%% classified-check threshold", MIN_CHECK_SUCCESS_RATIO * 100)
+    return MonitorHealth(
+        checked=checked, succeeded=succeeded, unknown=unknown,
+        not_checked=unattempted, healthy=healthy, deferred=deferred,
+        in_stock=in_stock, out_of_stock=out_of_stock,
+    )
+
 # ---------- Monitor ----------
 def run_monitor(test_mode=False):
     cfg = load_yaml()
+    if not test_mode and not cfg["products"]:
+        return summarize_monitor_health(0, 0, 0, 0, 0, False)
     state = load_state()
-
-    active_keys = active_state_keys(cfg["products"])
-    orphaned_keys = set(state) - active_keys
-    if orphaned_keys:
-        logging.info("Removing %s orphaned monitor state entries", len(orphaned_keys))
-        for orphaned_key in orphaned_keys:
-            state.pop(orphaned_key, None)
-        save_state(state)
 
     # Load environment variables
     load_dotenv()
@@ -277,39 +431,67 @@ def run_monitor(test_mode=False):
         
         return
 
-    # Normal monitoring mode
+    active_keys = active_state_keys(cfg["products"])
+    orphaned_keys = set(state) - active_keys
+    if orphaned_keys:
+        logging.info("Removing %s orphaned monitor state entries", len(orphaned_keys))
+        for orphaned_key in orphaned_keys:
+            state.pop(orphaned_key, None)
+        save_state(state)
+
+    # Normal monitoring mode. The session is reused for product checks only.
+    session = requests.Session()
+    deadline = time.monotonic() + RUN_DEADLINE_SECONDS
+    checked = in_stock = out_of_stock = unknown = 0
+    deferred = False
     for product in cfg["products"]:
+        if time.monotonic() >= deadline:
+            logging.error("Monitor run deadline reached before remaining products")
+            break
+        checked += 1
         url, title, pincode = product["url"], product["title"], product.get("pincode")
         key = product_state_key(product)
         logging.info("Checking %s (pincode %s)", title, pincode)
 
-        html = fetch_html(url, pincode)
+        try:
+            html = fetch_html(url, pincode, session=session, deadline=deadline)
+        except RetailerBackoffRequired:
+            unknown += 1
+            deferred = True
+            logging.error("Retailer requested a longer pause; stopping remaining checks")
+            break
         if not html:
+            unknown += 1
+            logging.warning("Product not checked for %s [%s]; stock remains unknown", title, pincode)
+            pause_between_checks(cfg.get("delay_between_requests", 3), deadline)
             continue
 
         classification = check_stock(html)
         last_status = previous_stock_status(state.get(key))
 
         if classification.status == StockStatus.UNKNOWN:
+            unknown += 1
             logging.warning(
                 "Stock status unknown for %s [%s]: %s; preserving last known state",
                 title,
                 pincode,
                 classification.reason,
             )
-            time.sleep(cfg.get("delay_between_requests", 3))
+            pause_between_checks(cfg.get("delay_between_requests", 3), deadline)
             continue
 
         if classification.status == StockStatus.OUT_OF_STOCK:
+            out_of_stock += 1
             state[key] = {
                 "stock_status": StockStatus.OUT_OF_STOCK.value,
                 "delivery": {},
             }
             save_state(state)
-            time.sleep(cfg.get("delay_between_requests", 3))
+            pause_between_checks(cfg.get("delay_between_requests", 3), deadline)
             continue
 
         if classification.status == StockStatus.IN_STOCK:
+            in_stock += 1
             message = f"✅ {title} is AVAILABLE!\nPincode: {pincode}\n{url}"
             subject = f"[HotWheels Alert] {title} available"
             if last_status != StockStatus.IN_STOCK:
@@ -368,9 +550,13 @@ def run_monitor(test_mode=False):
             state[key] = entry
             save_state(state)
 
-        time.sleep(cfg.get("delay_between_requests", 3))
+        pause_between_checks(cfg.get("delay_between_requests", 3), deadline)
 
     save_state(state)
+    getattr(session, "close", lambda: None)()
+    return summarize_monitor_health(
+        len(cfg["products"]), checked, in_stock, out_of_stock, unknown, deferred
+    )
 
 # ---------- CLI ----------
 def menu():
@@ -444,7 +630,9 @@ def main():
     
     try:
         if args.ci:
-            run_monitor()
+            health = run_monitor()
+            if health is not None and not health.healthy:
+                return 3
         elif args.test:
             run_monitor(test_mode=True)
         else:

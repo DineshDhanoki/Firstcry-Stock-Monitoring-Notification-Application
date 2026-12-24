@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import os
 import sys
+import tempfile
 import threading
 import types
 import unittest
@@ -62,14 +63,18 @@ dotenv_stub = sys.modules.get("dotenv") or types.ModuleType("dotenv")
 dotenv_stub.load_dotenv = getattr(dotenv_stub, "load_dotenv", lambda: None)
 sys.modules.setdefault("dotenv", dotenv_stub)
 
-yaml_stub = sys.modules.get("yaml") or types.ModuleType("yaml")
-yaml_stub.safe_load = getattr(yaml_stub, "safe_load", lambda _handle: {})
-yaml_stub.safe_dump = getattr(yaml_stub, "safe_dump", lambda *_args, **_kwargs: None)
+try:
+    import yaml as yaml_stub
+except ImportError:
+    yaml_stub = types.ModuleType("yaml")
+    yaml_stub.safe_load = lambda _handle: {}
+    yaml_stub.safe_dump = lambda *_args, **_kwargs: None
 sys.modules.setdefault("yaml", yaml_stub)
 
 telegram_bot = load_module(
     "telegram_bot_authorization_under_test", APP / "telegram_bot.py"
 )
+from firstcry_scraper import CatalogSearchResult, CatalogSearchStatus
 
 
 class FakeMessage:
@@ -128,10 +133,599 @@ def make_bot(owner_id=101):
         },
         clear=True,
     ):
-        return telegram_bot.HotWheelsBot()
+        bot = telegram_bot.HotWheelsBot()
+    # Most UI tests intentionally have no filesystem config. Real path-backed
+    # behavior is covered by dedicated TemporaryDirectory tests below.
+    config = {"products": []}
+    def read():
+        return SimpleNamespace(config=config, revision=None)
+    def update(mutator, *, expected_revision=None):
+        return read(), mutator(config)
+    bot.watchlist_store = SimpleNamespace(path=None, read=read, update=update)
+    return bot
 
 
 class TelegramAuthorizationTests(unittest.TestCase):
+    def test_edit_failure_releases_unsubmitted_catalog_lease(self):
+        bot = make_bot()
+        now = [100.0]
+        bot.catalog_cache.clock = lambda: now[0]
+        query = FakeQuery(101)
+        query.edit_message_text = AsyncMock(side_effect=RuntimeError("edit failed"))
+        with self.assertRaisesRegex(RuntimeError, "edit failed"):
+            asyncio.run(bot.show_hotwheels_list(query, "400001"))
+        self.assertEqual(0, bot._active_scrapes)
+        now[0] += 31
+        token, reason = bot.catalog_cache.start("400001")
+        self.assertIsNone(reason)
+        bot.catalog_cache.finish("400001", token)
+
+    def test_timeout_keeps_pincode_lease_until_worker_finishes(self):
+        bot = make_bot()
+        bot.catalog_timeout = 0.01
+        now = [100.0]
+        bot.catalog_cache.clock = lambda: now[0]
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_search(**kwargs):
+            calls.append(kwargs["pincode"])
+            started.set()
+            release.wait(timeout=2)
+            return CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                       [{"id": "1", "title": "Car"}])
+
+        bot.scraper.search_hotwheels = slow_search
+
+        async def scenario():
+            first = FakeQuery(101)
+            await bot.show_hotwheels_list(first, "400001")
+            self.assertIn("too long", first.edits[-1]["text"])
+            self.assertTrue(started.is_set())
+            bot.catalog_cache.invalidate("400001")
+            now[0] += 31
+            second = FakeQuery(202)
+            await bot.show_hotwheels_list(second, "400001")
+            self.assertIn("already running", second.edits[-1]["text"])
+            self.assertEqual(["400001"], calls)
+            release.set()
+            while bot._active_scrapes:
+                await asyncio.sleep(0)
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+            token, reason = bot.catalog_cache.start("400001")
+            self.assertIsNone(reason)
+            bot.catalog_cache.finish("400001", token)
+            await bot.shutdown()
+
+        asyncio.run(scenario())
+
+    def test_cancelled_waiter_keeps_lease_until_worker_finishes(self):
+        bot = make_bot()
+        now = [100.0]
+        bot.catalog_cache.clock = lambda: now[0]
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_search(**_kwargs):
+            started.set()
+            release.wait(timeout=2)
+            return CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                       [{"id": "1", "title": "Car"}])
+
+        bot.scraper.search_hotwheels = slow_search
+
+        async def scenario():
+            first = asyncio.create_task(bot.show_hotwheels_list(FakeQuery(101), "400001"))
+            await asyncio.to_thread(started.wait, 1)
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+            now[0] += 31
+            second = FakeQuery(202)
+            await bot.show_hotwheels_list(second, "400001")
+            self.assertIn("already running", second.edits[-1]["text"])
+            release.set()
+            while bot._active_scrapes:
+                await asyncio.sleep(0)
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+            await bot.shutdown()
+
+        asyncio.run(scenario())
+
+    def test_external_config_revision_invalidates_cached_entry(self):
+        bot = make_bot()
+        token, _ = bot.catalog_cache.start("400001")
+        bot.catalog_cache.finish("400001", token,
+                                 CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                                     [{"id": "1", "title": "Car"}]))
+        with tempfile.NamedTemporaryFile() as file:
+            bot.watchlist_store = SimpleNamespace(
+                path=Path(file.name),
+                read=lambda: SimpleNamespace(revision="changed"),
+            )
+            bot._catalog_config_revision = "original"
+            asyncio.run(bot._observe_config_revision())
+        self.assertIsNone(bot.catalog_cache.view("400001"))
+
+    def test_disappeared_config_invalidates_cached_entry(self):
+        bot = make_bot()
+        token, _ = bot.catalog_cache.start("400001")
+        bot.catalog_cache.finish("400001", token,
+                                 CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                                     [{"id": "1", "title": "Car"}]))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text("products: []")
+            bot.watchlist_store = SimpleNamespace(
+                path=path, read=lambda: SimpleNamespace(revision="original"),
+            )
+            asyncio.run(bot._observe_config_revision())
+            path.unlink()
+            bot.scraper.search_hotwheels = Mock()
+            query = FakeQuery(101)
+            asyncio.run(bot.show_hotwheels_list(query, "400001"))
+            self.assertIn("configuration could not be verified", query.edits[-1]["text"])
+            bot.scraper.search_hotwheels.assert_not_called()
+        self.assertIsNone(bot.catalog_cache.view("400001"))
+
+    def test_missing_real_config_from_first_observation_rejects_commit_then_creation(self):
+        bot = make_bot()
+        result = CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                     [{"id": "1", "title": "Car"}])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            old, _ = bot.catalog_cache.start("400001")
+            bot.catalog_cache.finish("400001", old, result)
+            self.assertFalse(asyncio.run(bot._observe_config_revision()))
+            self.assertTrue(bot._catalog_config_missing)
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+
+            bot.scraper.search_hotwheels = Mock()
+            query = FakeQuery(101)
+            asyncio.run(bot.show_hotwheels_list(query, "400001"))
+            self.assertIn("configuration could not be verified", query.edits[-1]["text"])
+            bot.scraper.search_hotwheels.assert_not_called()
+
+            pending, _ = bot.catalog_cache.start("110001")
+            self.assertFalse(bot._commit_catalog_if_config_current(
+                "110001", pending, result, None))
+            self.assertIsNone(bot.catalog_cache._states["110001"]["token"])
+            self.assertFalse(bot.catalog_cache.finish("110001", pending, result))
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            self.assertTrue(asyncio.run(bot._observe_config_revision()))
+            self.assertIsNotNone(bot._catalog_config_revision)
+            self.assertFalse(bot._catalog_config_missing)
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+            self.assertIsNone(bot.catalog_cache.view("110001"))
+            unverified, _ = bot.catalog_cache.start("220001")
+            self.assertFalse(bot._commit_catalog_if_config_current(
+                "220001", unverified, result, None))
+            self.assertIsNone(bot.catalog_cache._states["220001"]["token"])
+            fresh, _ = bot.catalog_cache.start("560001")
+            self.assertTrue(bot._commit_catalog_if_config_current(
+                "560001", fresh, result, bot._catalog_config_revision))
+            self.assertIsNotNone(bot.catalog_cache.view("560001"))
+
+    def test_config_creation_clears_metadata_entered_during_missing_period(self):
+        bot = make_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            self.assertFalse(asyncio.run(bot._observe_config_revision()))
+            token, _ = bot.catalog_cache.start("400001")
+            bot.catalog_cache.finish("400001", token,
+                                     CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                                         [{"id": "1", "title": "Car"}]))
+            self.assertIsNotNone(bot.catalog_cache.view("400001"))
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            self.assertTrue(asyncio.run(bot._observe_config_revision()))
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+
+    def test_pathless_in_memory_store_can_commit_without_revision(self):
+        bot = make_bot()
+        bot.watchlist_store = SimpleNamespace(path=None)
+        token, _ = bot.catalog_cache.start("400001")
+        result = CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                     [{"id": "1", "title": "Car"}])
+        self.assertTrue(bot._commit_catalog_if_config_current(
+            "400001", token, result, None))
+        self.assertIsNotNone(bot.catalog_cache.view("400001"))
+
+    def test_config_creation_during_unverified_token_cannot_fill_cache(self):
+        bot = make_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            self.assertFalse(asyncio.run(bot._observe_config_revision()))
+            token, _ = bot.catalog_cache.start("400001")
+            result = CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                         [{"id": "1", "title": "Car"}])
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            self.assertTrue(asyncio.run(bot._observe_config_revision()))
+            self.assertFalse(bot._commit_catalog_if_config_current(
+                "400001", token, result, None))
+            self.assertFalse(bot.catalog_cache.finish("400001", token, result))
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+
+    def test_revision_lock_timeout_releases_finished_worker_token(self):
+        bot = make_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            self.assertTrue(asyncio.run(bot._observe_config_revision()))
+            token, _ = bot.catalog_cache.start("400001")
+            result = CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                         [{"id": "1", "title": "Car"}])
+            with patch.object(bot.watchlist_store, "apply_if_revision",
+                              side_effect=telegram_bot.WatchlistLockTimeout("busy")):
+                self.assertFalse(bot._commit_catalog_if_config_current(
+                    "400001", token, result, bot._catalog_config_revision))
+            self.assertIsNone(bot.catalog_cache._states["400001"]["token"])
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+
+    def test_real_config_deletion_during_in_flight_scrape_rejects_result(self):
+        bot = make_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            result = CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                         [{"id": "1", "title": "Car"}])
+
+            async def scenario():
+                started = asyncio.Event()
+                release = asyncio.Event()
+
+                async def scrape(*_args, **_kwargs):
+                    started.set()
+                    await release.wait()
+                    return result
+
+                bot.run_scrape = AsyncMock(side_effect=scrape)
+                query = FakeQuery(101)
+                pending = asyncio.create_task(bot.show_hotwheels_list(query, "400001"))
+                started_waiter = asyncio.create_task(started.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {pending, started_waiter}, timeout=1,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if pending in done:
+                        await pending
+                    self.assertIn(started_waiter, done, "scrape did not start")
+                    path.unlink()
+                    release.set()
+                    await asyncio.wait_for(pending, timeout=2)
+                    self.assertTrue(bot._catalog_config_missing)
+                    self.assertIsNone(bot.catalog_cache.view("400001"))
+                    self.assertNotIn("products_400001", bot.products_cache)
+                    self.assertIn("configuration could not be verified",
+                                  query.edits[-1]["text"].lower())
+                finally:
+                    release.set()
+                    started_waiter.cancel()
+                    if not pending.done():
+                        pending.cancel()
+                    await asyncio.gather(started_waiter, pending,
+                                         return_exceptions=True)
+
+            asyncio.run(scenario())
+
+    def test_external_watchlist_update_invalidates_on_next_browse(self):
+        bot = make_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            asyncio.run(bot._observe_config_revision())
+            token, _ = bot.catalog_cache.start("400001")
+            bot.catalog_cache.finish("400001", token,
+                                     CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                                         [{"id": "1", "title": "Car"}]))
+            external = telegram_bot.LocalWatchlistStore(path)
+            external.update(lambda config: telegram_bot.add_product(
+                config, "Hot Wheels Car",
+                "https://www.firstcry.com/hot-wheels/car/1/product-detail",
+                "400001",
+            ))
+            asyncio.run(bot._observe_config_revision())
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+
+    def test_external_config_change_during_scrape_rejects_obsolete_result(self):
+        bot = make_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            expected = bot.watchlist_store.read().revision
+            bot._catalog_config_revision = expected
+            token, _ = bot.catalog_cache.start("400001")
+            external = telegram_bot.LocalWatchlistStore(path)
+            external.update(lambda config: config.update(delay_between_requests=4))
+            result = CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                         [{"id": "1", "title": "Car"}])
+            committed = bot._commit_catalog_if_config_current(
+                "400001", token, result, expected,
+            )
+            self.assertFalse(committed)
+            self.assertIsNone(bot.catalog_cache.view("400001"))
+            self.assertNotIn("products_400001", bot.products_cache)
+
+    def test_external_watchlist_change_while_scrape_waits_does_not_refill(self):
+        bot = make_bot()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text("products: []\ndelay_between_requests: 3\n")
+            bot.watchlist_store = telegram_bot.LocalWatchlistStore(path)
+            product = {"id": "1", "title": "Car", "price": "100",
+                       "url": "https://www.firstcry.com/hot-wheels/car/1/product-detail"}
+
+            async def scenario():
+                started = asyncio.Event()
+                release = asyncio.Event()
+
+                async def scrape(*_args, **_kwargs):
+                    started.set()
+                    await release.wait()
+                    return CatalogSearchResult(CatalogSearchStatus.PARTIAL, [product])
+
+                bot.run_scrape = AsyncMock(side_effect=scrape)
+                query = FakeQuery(101)
+                pending = asyncio.create_task(bot.show_hotwheels_list(query, "400001"))
+                started_waiter = asyncio.create_task(started.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {pending, started_waiter}, timeout=1,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if pending in done:
+                        await pending  # Surface setup errors instead of hanging.
+                    self.assertIn(started_waiter, done, "scrape did not start within 1 second")
+                    external = telegram_bot.LocalWatchlistStore(path)
+                    await asyncio.wait_for(asyncio.to_thread(
+                        external.update, lambda config: telegram_bot.add_product(
+                            config, "Hot Wheels Other",
+                            "https://www.firstcry.com/hot-wheels/other/2/product-detail",
+                            "400001",
+                        )
+                    ), timeout=2)
+                    release.set()
+                    await asyncio.wait_for(pending, timeout=2)
+                    self.assertNotIn("products_400001", bot.products_cache)
+                    self.assertIn("superseded", query.edits[-1]["text"])
+                finally:
+                    release.set()
+                    started_waiter.cancel()
+                    if not pending.done():
+                        pending.cancel()
+                    await asyncio.gather(started_waiter, pending, return_exceptions=True)
+
+            asyncio.run(scenario())
+
+
+    def test_stale_generation_rejects_reorder_and_removal_at_both_steps(self):
+        bot = make_bot()
+        bot.catalog_cache.cooldown = 0  # This test drives replacement generations directly.
+        a = {"id": "1", "title": "Hot Wheels A", "price": "100",
+             "url": "https://www.firstcry.com/hot-wheels/a/1/product-detail"}
+        b = {"id": "2", "title": "Hot Wheels B", "price": "100",
+             "url": "https://www.firstcry.com/hot-wheels/b/2/product-detail"}
+        bot.scraper.get_product_details = Mock(return_value={"stock_status": "unknown"})
+
+        def seed(products):
+            bot.catalog_cache.invalidate("400001")
+            token, _ = bot.catalog_cache.start("400001")
+            bot.catalog_cache.finish("400001", token,
+                                     CatalogSearchResult(CatalogSearchStatus.PARTIAL, products))
+            return bot.catalog_cache.view("400001").entry.generation
+
+        old = seed([a, b])
+        seed([b, a])
+        stale_product = FakeQuery(101, data=f"product2:400001:0:{old}:0")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=stale_product), None))
+        self.assertIn("stale", stale_product.answers[-1]["text"])
+        bot.scraper.get_product_details.assert_not_called()
+
+        current = bot.catalog_cache.view("400001").entry.generation
+        details = FakeQuery(101, data=f"product2:400001:0:{current}:1")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=details), None))
+        add_callback = details.edits[-1]["reply_markup"].inline_keyboard[0][0].callback_data
+        self.assertTrue(add_callback.startswith("add2:"))
+        seed([b])
+        bot.add_validated_product = Mock()
+        stale_add = FakeQuery(101, data=add_callback)
+        asyncio.run(bot.handle_callback(FakeUpdate(query=stale_add), None))
+        self.assertIn("stale", stale_add.answers[-1]["text"])
+        bot.add_validated_product.assert_not_called()
+
+    def test_old_button_from_previous_process_does_not_match_new_generation(self):
+        product = {"id": "1", "title": "Hot Wheels A", "price": "100",
+                   "url": "https://www.firstcry.com/hot-wheels/a/1/product-detail"}
+        bots = [make_bot(), make_bot()]
+        for bot, prefix in zip(bots, ("aaaaaaaaaaaa", "bbbbbbbbbbbb")):
+            bot.catalog_cache.generation_prefix = prefix
+            token, _ = bot.catalog_cache.start("400001")
+            bot.catalog_cache.finish("400001", token,
+                                     CatalogSearchResult(CatalogSearchStatus.PARTIAL, [product]))
+        old = bots[0].catalog_cache.view("400001").entry.generation
+        callback = f"product2:400001:0:{old}:0"
+        self.assertLessEqual(len(callback.encode()), 64)
+        self.assertNotEqual(old, bots[1].catalog_cache.view("400001").entry.generation)
+        query = FakeQuery(101, data=callback)
+        bots[1].scraper.get_product_details = Mock()
+        asyncio.run(bots[1].handle_callback(FakeUpdate(query=query), None))
+        self.assertIn("stale", query.answers[-1]["text"])
+        bots[1].scraper.get_product_details.assert_not_called()
+        self.assertIsNone(telegram_bot.parse_callback_data(callback + "x" * 65))
+
+    def test_catalog_ttl_hit_manual_rate_limit_and_stale_failure(self):
+        bot = make_bot()
+        now = [100.0]
+        bot.catalog_cache.clock = lambda: now[0]
+        bot.catalog_cache.wall_clock = lambda: 1_700_000_000.0
+        product = {"id": "1", "title": "Hot Wheels Car", "price": "100",
+                   "url": "https://www.firstcry.com/hot-wheels/car/1/product-detail"}
+        partial = CatalogSearchResult(CatalogSearchStatus.PARTIAL, [product],
+                                      "Incomplete", 2, "page_limit")
+        bot.scraper.search_hotwheels = Mock(side_effect=[
+            partial, partial, CatalogSearchResult(CatalogSearchStatus.UNAVAILABLE),
+        ])
+
+        first = FakeQuery(101, data="list:400001:0")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=first), None))
+        self.assertIn("Metadata last updated: 2023-11-14 22:13 UTC", first.edits[-1]["text"])
+        self.assertIn("Catalog coverage is partial", first.edits[-1]["text"])
+        self.assertIn("Catalog metadata is not live stock", first.edits[-1]["text"])
+        hit = FakeQuery(101, data="list:400001:0")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=hit), None))
+        self.assertEqual(1, bot.scraper.search_hotwheels.call_count)
+
+        limited = FakeQuery(101, data="catalog-retry:400001")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=limited), None))
+        self.assertIn("rate limited", limited.edits[-1]["text"])
+        self.assertEqual(1, bot.scraper.search_hotwheels.call_count)
+        now[0] += 31
+        refreshed = FakeQuery(101, data="catalog-retry:400001")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=refreshed), None))
+        self.assertEqual(2, bot.scraper.search_hotwheels.call_count)
+        self.assertIn("Metadata cache is within its TTL", refreshed.edits[-1]["text"])
+        now[0] += 121
+        failed = FakeQuery(101, data="list:400001:0")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=failed), None))
+        self.assertEqual(3, bot.scraper.search_hotwheels.call_count)
+        self.assertIn("Metadata is stale", failed.edits[-1]["text"])
+        self.assertIn("Catalog coverage is partial", failed.edits[-1]["text"])
+        self.assertIn("Metadata last updated: 2023-11-14 22:13 UTC", failed.edits[-1]["text"])
+
+    def test_concurrent_refresh_and_invalidation_reject_late_result(self):
+        bot = make_bot()
+        product = {"id": "1", "title": "Hot Wheels Car",
+                   "url": "https://www.firstcry.com/hot-wheels/car/1/product-detail"}
+        partial = CatalogSearchResult(CatalogSearchStatus.PARTIAL, [product],
+                                      "Incomplete", 1, "page_limit")
+
+        async def scenario():
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def scrape(*_args, **_kwargs):
+                started.set()
+                await release.wait()
+                return partial
+
+            bot.run_scrape = AsyncMock(side_effect=scrape)
+            first = FakeQuery(101, data="list:400001:0")
+            pending = asyncio.create_task(bot.handle_callback(FakeUpdate(query=first), None))
+            await started.wait()
+            second = FakeQuery(101, data="catalog-retry:400001")
+            await bot.handle_callback(FakeUpdate(query=second), None)
+            self.assertIn("already running", second.edits[-1]["text"])
+            self.assertEqual(1, bot.run_scrape.await_count)
+            bot.catalog_cache.invalidate("400001")
+            release.set()
+            await pending
+            self.assertNotIn("products_400001", bot.products_cache)
+            self.assertIn("superseded", first.edits[-1]["text"])
+
+        asyncio.run(scenario())
+
+    def test_config_mutation_invalidates_only_affected_pincode(self):
+        bot = make_bot()
+        now = [100.0]
+        bot.catalog_cache.clock = lambda: now[0]
+        partial = CatalogSearchResult(CatalogSearchStatus.PARTIAL,
+                                      [{"id": "1", "title": "Car"}], "Incomplete")
+        for pincode in ("400001", "110001"):
+            token, _ = bot.catalog_cache.start(pincode)
+            bot.catalog_cache.finish(pincode, token, partial)
+        config = {"products": [
+            {"id": "a", "pincode": "400001", "title": "A"},
+            {"id": "b", "pincode": "110001", "title": "B"},
+        ]}
+
+        class FakeStore:
+            def update(self, mutator, *, expected_revision=None):
+                return None, mutator(config)
+
+        bot.watchlist_store = FakeStore()
+        bot.update_config(lambda candidate: candidate["products"][0].update(title="Changed"))
+        self.assertIsNone(bot.catalog_cache.view("400001"))
+        self.assertIsNotNone(bot.catalog_cache.view("110001"))
+        now[0] += 31
+        for pincode in ("400001", "560001"):
+            token, _ = bot.catalog_cache.start(pincode)
+            bot.catalog_cache.finish(pincode, token, partial)
+        bot.update_config(lambda candidate: candidate["products"][0].update(pincode="110001"))
+        self.assertIsNone(bot.catalog_cache.view("400001"))
+        self.assertIsNone(bot.catalog_cache.view("110001"))
+        self.assertIsNotNone(bot.catalog_cache.view("560001"))
+        bot.update_config(lambda candidate: candidate.update(settings={"changed": True}))
+        self.assertIsNone(bot.catalog_cache.view("560001"))
+
+    def test_partial_catalog_stays_labeled_in_cache_and_retry_is_owner_only(self):
+        bot = make_bot()
+        bot.catalog_cache.cooldown = 0
+        product = {
+            "id": "123", "title": "Hot Wheels Car",
+            "url": "https://www.firstcry.com/hot-wheels/car/123/product-detail",
+            "price": "100", "stock_status": "unknown",
+        }
+        bot.scraper.search_hotwheels = Mock(side_effect=[
+            CatalogSearchResult(CatalogSearchStatus.PARTIAL, [product],
+                                "Incomplete", 1, "page_failed", 2, True),
+            CatalogSearchResult(CatalogSearchStatus.PARTIAL, [product],
+                                "Incomplete", 2, "reported_empty_page"),
+        ])
+
+        first = FakeQuery(101, data="list:400001:0")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=first), None))
+        self.assertIn("Catalog coverage is partial", first.edits[-1]["text"])
+        self.assertIn("candidate products could not be parsed", first.edits[-1]["text"])
+        callbacks = [button.callback_data for row in first.edits[-1]["reply_markup"].inline_keyboard
+                     for button in row]
+        self.assertIn("catalog-retry:400001", callbacks)
+
+        cached = FakeQuery(101, data="list:400001:0")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=cached), None))
+        self.assertIn("Catalog coverage is partial", cached.edits[-1]["text"])
+        self.assertEqual(1, bot.scraper.search_hotwheels.call_count)
+
+        denied = FakeQuery(202, data="catalog-retry:400001")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=denied), None))
+        self.assertEqual(1, bot.scraper.search_hotwheels.call_count)
+        self.assertTrue(denied.answers[-1]["show_alert"])
+        self.assertEqual(CatalogSearchStatus.PARTIAL, bot.catalog_coverage["400001"].status)
+        self.assertEqual([{key: value for key, value in product.items()
+                           if key != "stock_status"}], bot.products_cache["products_400001"])
+
+        retried = FakeQuery(101, data="catalog-retry:400001")
+        asyncio.run(bot.handle_callback(FakeUpdate(query=retried), None))
+        self.assertEqual(2, bot.scraper.search_hotwheels.call_count)
+        self.assertIn("Catalog coverage is partial", retried.edits[-1]["text"])
+        self.assertNotIn("candidate products could not be parsed", retried.edits[-1]["text"])
+
+    def test_zero_product_partial_sample_stays_partial_in_cache_and_ui(self):
+        bot = make_bot()
+        bot.catalog_cache.wall_clock = lambda: 1_700_000_000.0
+        bot.scraper.search_hotwheels = Mock(return_value=CatalogSearchResult(
+            CatalogSearchStatus.PARTIAL, [], "Incomplete", 1, "reported_empty_page"))
+        first = FakeQuery(101)
+        asyncio.run(bot.show_hotwheels_list(first, "400001"))
+        self.assertEqual(1, bot.scraper.search_hotwheels.call_args.kwargs["max_pages"])
+        text = first.edits[-1]["text"]
+        self.assertIn("Catalog coverage is partial", text)
+        self.assertIn("not a verified empty catalog", text)
+        self.assertIn("Metadata last updated: 2023-11-14 22:13 UTC", text)
+        self.assertEqual(CatalogSearchStatus.PARTIAL,
+                         bot.catalog_cache.view("400001").entry.result.status)
+        cached = FakeQuery(101)
+        asyncio.run(bot.show_hotwheels_list(cached, "400001"))
+        self.assertEqual(1, bot.scraper.search_hotwheels.call_count)
+        self.assertIn("Catalog coverage is partial", cached.edits[-1]["text"])
+
     def test_slow_scrape_does_not_block_unrelated_telegram_update(self):
         bot = make_bot()
         started = threading.Event()
@@ -232,7 +826,7 @@ class TelegramAuthorizationTests(unittest.TestCase):
                 for row in query.edits[-1]["reply_markup"].inline_keyboard
                 for button in row
             ]
-            self.assertIn("list:400001:0", callbacks)
+            self.assertIn("catalog-retry:400001", callbacks)
             with self.assertRaises(telegram_bot.ScrapeBusyError):
                 await bot.run_scrape(101, lambda: None, timeout=1)
             release.set()
@@ -338,11 +932,16 @@ class TelegramAuthorizationTests(unittest.TestCase):
             }
             for index in range(7)
         ]
-        bot.products_cache["products_560001"] = products
+        token, _ = bot.catalog_cache.start("560001")
+        bot.catalog_cache.finish(
+            "560001", token,
+            CatalogSearchResult(CatalogSearchStatus.PARTIAL, products, "Incomplete"),
+        )
         bot.scraper.get_product_details = Mock(
             return_value={"stock_status": "unknown"}
         )
-        product_query = FakeQuery(101, data="product:560001:1:5")
+        generation = bot.catalog_cache.view("560001").entry.generation
+        product_query = FakeQuery(101, data=f"product2:560001:1:{generation}:5")
 
         asyncio.run(bot.handle_callback(FakeUpdate(query=product_query), None))
 
@@ -373,7 +972,7 @@ class TelegramAuthorizationTests(unittest.TestCase):
         asyncio.run(bot.handle_callback(FakeUpdate(query=query), None))
 
         self.assertTrue(query.answers[-1]["show_alert"])
-        self.assertIn("no longer in the current catalog", query.answers[-1]["text"])
+        self.assertIn("outdated", query.answers[-1]["text"])
         self.assertIn("fresh option", query.edits[-1]["text"])
 
     def test_every_generated_keyboard_action_has_a_route(self):
@@ -403,8 +1002,11 @@ class TelegramAuthorizationTests(unittest.TestCase):
 
         representative_dynamic_actions = {
             "list:400001:0": "list",
+            "catalog-retry:400001": "catalog_retry",
             "product:400001:0:0": "product",
             "add:400001:0:0": "add",
+            "product2:400001:0:abcdef1234561:0": "product_v2",
+            "add2:400001:0:abcdef1234561:0": "add_v2",
             "manage:0123456789abcdef": "manage",
             "remove:0123456789abcdef": "remove",
             "pin-edit:0123456789abcdef": "pin_edit",
@@ -424,8 +1026,11 @@ class TelegramAuthorizationTests(unittest.TestCase):
             "test": "test",
             "pincode": "pin:400001",
             "list": "list:400001:0",
+            "catalog_retry": "catalog-retry:400001",
             "product": "product:400001:0:0",
             "add": "add:400001:0:0",
+            "product_v2": "product2:400001:0:abcdef1234561:0",
+            "add_v2": "add2:400001:0:abcdef1234561:0",
             "manage": "manage:0123456789abcdef",
             "remove": "remove:0123456789abcdef",
             "pin_edit": "pin-edit:0123456789abcdef",
@@ -437,8 +1042,11 @@ class TelegramAuthorizationTests(unittest.TestCase):
             | {
                 "pincode",
                 "list",
+                "catalog_retry",
                 "product",
                 "add",
+                "product_v2",
+                "add_v2",
                 "manage",
                 "remove",
                 "pin_edit",
@@ -467,12 +1075,14 @@ class TelegramAuthorizationTests(unittest.TestCase):
                     bot.show_watchlist.assert_awaited_once_with(query)
                 elif kind == "test":
                     bot.test_notifications.assert_awaited_once_with(query)
-                elif kind in {"pincode", "list"}:
+                elif kind in {"pincode", "list", "catalog_retry"}:
                     bot.show_hotwheels_list.assert_awaited_once()
-                elif kind == "product":
+                elif kind == "product_v2":
                     bot.show_product_details.assert_awaited_once()
-                elif kind == "add":
+                elif kind == "add_v2":
                     bot.add_to_watchlist.assert_awaited_once()
+                elif kind in {"product", "add"}:
+                    self.assertIn("outdated", query.answers[-1]["text"])
                 elif kind == "manage":
                     bot.show_managed_product.assert_awaited_once()
                 elif kind == "remove":

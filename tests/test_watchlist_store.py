@@ -11,15 +11,6 @@ from pathlib import Path
 APP = Path(__file__).resolve().parents[1] / "hotwheels-monitor"
 sys.path.insert(0, str(APP))
 
-import config_validation  # noqa: E402
-import yaml  # noqa: E402
-
-
-config_validation._load_yaml_with_unique_keys = json.loads
-yaml.safe_dump = lambda value, sort_keys=False: json.dumps(
-    value, indent=2, sort_keys=sort_keys
-)
-
 from watchlist_identity import product_state_key  # noqa: E402
 from watchlist_mutations import (  # noqa: E402
     add_product,
