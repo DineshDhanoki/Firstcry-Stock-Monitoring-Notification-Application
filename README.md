@@ -307,8 +307,9 @@ python monitor.py
 
 ## ⚙️ Automatic GitHub Actions setup
 
-The workflow is located at `.github/workflows/monitor.yml` and is configured
-for scheduled and manual execution.
+The workflow is located at `.github/workflows/monitor.yml`. It starts with
+manual execution only because this repository's watchlist is empty. This avoids
+repeated failed scheduled runs before setup is complete.
 
 ### 1. Fork this repository
 
@@ -320,8 +321,8 @@ watchlist or pincodes should not be public.
 Edit the intentionally empty `hotwheels-monitor/config.yaml` in your fork and
 commit only real, validated FirstCry product URLs and pincodes. Run
 `python scripts/check_config.py` from the repository root before committing.
-The scheduled monitor reports an empty watchlist as unhealthy and exits nonzero
-in CI; populate and validate it before enabling unattended runs.
+An empty watchlist is unhealthy and causes a manual monitor run to fail. Add and
+validate real products before enabling unattended runs.
 
 ### 3. Add repository secrets
 
@@ -364,6 +365,17 @@ Add only the channels you plan to use.
 Open **Actions → HotWheels Monitor → Run workflow**. Read the complete log and
 confirm that the monitor checked the intended products without exposing a
 secret.
+
+After a successful manual run, enable the 15-minute schedule by adding these
+lines under `on:` in `.github/workflows/monitor.yml`, above `workflow_dispatch:`:
+
+```yaml
+  schedule:
+    - cron: "*/15 * * * *"
+```
+
+Commit the workflow change to your default branch. GitHub then runs the monitor
+on the schedule. Keep the schedule disabled if the watchlist is empty.
 
 ### 5. Understand durable state
 

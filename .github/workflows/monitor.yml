@@ -1,9 +1,10 @@
 name: HotWheels Monitor
 
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   workflow_dispatch:
+
+# Add a schedule only after committing a validated, non-empty watchlist.
+# Example: cron: "*/15 * * * *"
 
 permissions:
   contents: write
