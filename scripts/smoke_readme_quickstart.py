@@ -75,6 +75,11 @@ def main():
         shutil.copyfile(app / "env.example", app / ".env")
         shutil.copyfile(app / "config.example.yaml", app / "config.yaml")
         run(str(python), "../scripts/check_config.py", "config.yaml", cwd=app)
+        # Reproduce Windows' legacy console encoding on every CI platform.
+        run(
+            str(python), "../scripts/check_config.py", "config.yaml", cwd=app,
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        )
 
         # No live product or provider calls: an empty watchlist must fail health
         # explicitly. This still proves the documented monitor path runs.
