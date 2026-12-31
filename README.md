@@ -307,9 +307,10 @@ python monitor.py
 
 ## ⚙️ Automatic GitHub Actions setup
 
-The workflow is located at `.github/workflows/monitor.yml`. It starts with
-manual execution only because this repository's watchlist is empty. This avoids
-repeated failed scheduled runs before setup is complete.
+The workflow is located at `.github/workflows/monitor.yml`. It checks every
+15 minutes and also supports manual runs. Scheduled runs skip monitoring while
+the committed watchlist is empty. A manual run with an empty watchlist fails
+with a setup message so it cannot appear to have checked any products.
 
 ### 1. Fork this repository
 
@@ -360,22 +361,20 @@ Add only the channels you plan to use.
 | `TWILIO_WHATSAPP_FROM` | Twilio WhatsApp sender |
 | `TWILIO_WHATSAPP_TO` | Your WhatsApp destination |
 
-### 4. Run it manually before trusting the schedule
+### 4. Run it manually and review the scheduled checks
 
 Open **Actions → HotWheels Monitor → Run workflow**. Read the complete log and
 confirm that the monitor checked the intended products without exposing a
 secret.
 
-After a successful manual run, enable the 15-minute schedule by adding these
-lines under `on:` in `.github/workflows/monitor.yml`, above `workflow_dispatch:`:
-
-```yaml
-  schedule:
-    - cron: "*/15 * * * *"
-```
-
-Commit the workflow change to your default branch. GitHub then runs the monitor
-on the schedule. Keep the schedule disabled if the watchlist is empty.
+The 15-minute schedule is already configured. Commit a validated, non-empty
+watchlist to your fork's default branch before relying on it. Until then,
+scheduled runs skip the store request and notification steps. After setup,
+check the Actions log for a real classified result; GitHub may delay scheduled
+runs, so the interval is a request rather than a timing guarantee. With a
+non-empty watchlist, the workflow fails before contacting FirstCry if none of
+the Telegram, email, or WhatsApp secret groups is complete. The check reports
+only missing setup, never secret values.
 
 ### 5. Understand durable state
 
