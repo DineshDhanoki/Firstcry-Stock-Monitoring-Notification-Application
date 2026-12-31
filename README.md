@@ -251,6 +251,12 @@ This installs the exact, hash-verified versions recorded in the repository's
 runtime lock. Python 3.14 is not yet supported; CI tests every supported minor
 version so the documented range is an enforced promise rather than a guess.
 
+CI also runs this setup in an isolated local clone on Linux and Windows using
+Python 3.11. The quickstart smoke check installs from this command, validates
+the example configuration, and confirms that `python monitor.py --ci` reports
+an explicit health failure for the intentionally empty watchlist. It does not send a test
+notification or make a live retailer request.
+
 ### 4. Create your private environment file
 
 On macOS or Linux:
