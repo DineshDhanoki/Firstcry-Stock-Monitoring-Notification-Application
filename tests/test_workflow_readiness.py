@@ -23,13 +23,13 @@ class WorkflowReadinessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             config = ROOT / "hotwheels-monitor" / "config.yaml"
-            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule", "GITHUB_OUTPUT": str(output)}), \
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule", "GITHUB_OUTPUT": str(output)}, clear=True), \
                  contextlib.redirect_stdout(io.StringIO()) as stdout:
                 self.assertEqual(0, readiness.main([str(config)]))
             self.assertIn("skipped", stdout.getvalue())
             self.assertEqual("ready=false\n", output.read_text(encoding="utf-8"))
 
-            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_OUTPUT": str(output)}), \
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_OUTPUT": str(output)}, clear=True), \
                  contextlib.redirect_stderr(io.StringIO()) as stderr:
                 self.assertEqual(3, readiness.main([str(config)]))
             self.assertIn("No products configured", stderr.getvalue())
@@ -46,7 +46,7 @@ class WorkflowReadinessTests(unittest.TestCase):
                 "delay_between_requests: 3\n", encoding="utf-8"
             )
             output = Path(directory) / "output"
-            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule", "GITHUB_OUTPUT": str(output)}), \
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule", "GITHUB_OUTPUT": str(output)}, clear=True), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(0, readiness.main([str(config)]))
             self.assertEqual("ready=true\n", output.read_text(encoding="utf-8"))
