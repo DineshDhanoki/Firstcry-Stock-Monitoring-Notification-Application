@@ -3,6 +3,7 @@ from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from dotenv import load_dotenv
 from stock_status import StockStatus, classify_stock_html, coerce_stock_status
 from state_store import StateStoreError, create_state_store
@@ -17,8 +18,9 @@ from watchlist_store import LocalWatchlistStore
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-CONFIG_FILE = "config.yaml"
-STATE_FILE = "state.json"
+APP_DIRECTORY = Path(__file__).resolve().parent
+CONFIG_FILE = str(APP_DIRECTORY / "config.yaml")
+STATE_FILE = str(APP_DIRECTORY / "state.json")
 RETRY_BASE_SECONDS = 60
 RETRY_MAX_SECONDS = 3600
 FETCH_ATTEMPTS = 3
@@ -370,7 +372,7 @@ def run_monitor(test_mode=False):
     state = load_state()
 
     # Load environment variables
-    load_dotenv()
+    load_dotenv(dotenv_path=APP_DIRECTORY / ".env")
 
     # Telegram configuration
     telegram_bot = os.getenv("TELEGRAM_BOT_TOKEN") or (cfg.get("telegram") or {}).get("bot_token")

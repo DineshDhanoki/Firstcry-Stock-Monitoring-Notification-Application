@@ -35,7 +35,7 @@ yaml_stub.safe_dump = getattr(yaml_stub, "safe_dump", lambda *_args, **_kwargs: 
 sys.modules.setdefault("yaml", yaml_stub)
 
 dotenv_stub = sys.modules.get("dotenv") or types.ModuleType("dotenv")
-dotenv_stub.load_dotenv = getattr(dotenv_stub, "load_dotenv", lambda: None)
+dotenv_stub.load_dotenv = getattr(dotenv_stub, "load_dotenv", lambda **_kwargs: None)
 sys.modules.setdefault("dotenv", dotenv_stub)
 
 state_store = load_module("state_store", APP / "state_store.py")
@@ -407,7 +407,7 @@ class DurableStateTests(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("MONITOR_STATE_BACKEND: github", workflow)
         self.assertIn("permissions:\n  contents: write", workflow)
-        self.assertIn("python monitor.py --ci", workflow)
+        self.assertIn("python hotwheels-monitor/monitor.py --ci", workflow)
 
 
 if __name__ == "__main__":

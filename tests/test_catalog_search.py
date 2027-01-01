@@ -477,7 +477,7 @@ telegram_ext_stub.filters = SimpleNamespace()
 telegram_ext_stub.ContextTypes = SimpleNamespace(DEFAULT_TYPE=object)
 
 dotenv_stub = types.ModuleType("dotenv")
-dotenv_stub.load_dotenv = lambda: None
+dotenv_stub.load_dotenv = lambda **_kwargs: None
 try:
     import yaml as yaml_stub
 except ImportError:

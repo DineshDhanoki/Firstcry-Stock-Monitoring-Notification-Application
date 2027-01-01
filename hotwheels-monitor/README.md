@@ -1,7 +1,9 @@
 # 🔔 HotWheels Stock Monitor
 
 This project monitors **Hot Wheels products on FirstCry** and sends notifications to you via **Telegram and/or Email** when selected items are back in stock for your chosen pincode.  
-It runs automatically every 15 minutes using **GitHub Actions**, so it works even when your computer is off.  
+It can run through **GitHub Actions** while your computer is off. Enable a
+schedule after validating a real watchlist and a manual run, as explained in
+the [root setup guide](../README.md#automatic-github-actions-setup).
 
 ---
 
@@ -80,15 +82,21 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
 
 ### 3. First Time Setup (Local)
 
+Run all commands below from the repository root. The application keeps its
+private `.env`, configuration, and local state in `hotwheels-monitor/` regardless
+of the shell's current directory. Create and activate a Python 3.11–3.13
+virtual environment using the [root quickstart](../README.md#-five-minute-local-setup)
+before installing dependencies.
+
 1. **Install dependencies:**
    ```bash
-   pip install -r requirements.txt
+   python -m pip install --require-hashes -r requirements.lock
    ```
 
 2. **Configure Telegram bot:**
    ```bash
-   cp env.example .env
-   # Edit .env with your Telegram bot token and chat ID
+   cp hotwheels-monitor/env.example hotwheels-monitor/.env
+   # Edit hotwheels-monitor/.env with your Telegram bot token and chat ID
    ```
 
    `.env` is intentionally ignored by Git. Keep credentials out of
@@ -98,13 +106,13 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
 
 3. **Test your setup:**
    ```bash
-   python test_telegram.py    # Test basic notifications
-   python test_bot.py         # Test bot functionality
+   python hotwheels-monitor/test_telegram.py    # Test basic notifications
+   python hotwheels-monitor/test_bot.py         # Test bot functionality
    ```
 
 4. **Start the Telegram bot:**
    ```bash
-   python telegram_bot.py
+   python hotwheels-monitor/telegram_bot.py
    ```
 
 5. **Use the bot in Telegram:**
@@ -183,8 +191,8 @@ Go to **Repo → Settings → Secrets and variables → Actions** and add:
    substitute for access control.
 
 ### 4. Automated Runs
-- GitHub Actions (`.github/workflows/monitor.yml`) runs every 15 minutes.
-- You’ll get notifications on Telegram/Email when products are in stock.
+- The GitHub Actions workflow (`../.github/workflows/monitor.yml`) supports manual runs. Follow the root setup guide to enable a 15-minute schedule after setup.
+- Configured channels can notify you when a product is verified in stock; delivery is not guaranteed.
 
 #### State persistence and recovery
 
@@ -209,8 +217,8 @@ unversioned local state is accepted once and rewritten as schema v1 on save.
 
 Configuration uses the same atomic write mechanism, but never falls back
 silently: invalid `config.yaml` stops startup. Validate or migrate it with
-`python ../scripts/check_config.py [--migrate]`, and explicitly recover a
-validated copy with `python ../scripts/check_config.py --restore-backup`.
+`python scripts/check_config.py [--migrate]`, and explicitly recover a
+validated copy with `python scripts/check_config.py --restore-backup`.
 
 Telegram and the local CLI now mutate that configuration through a shared
 watchlist transaction store. The complete read-modify-validate-write sequence
@@ -249,13 +257,13 @@ is implemented.
 ### Local Testing
 1. **Test individual channels:**
    ```bash
-   python test_telegram.py    # Test Telegram
-   python test_whatsapp.py    # Test WhatsApp
+   python hotwheels-monitor/test_telegram.py    # Test Telegram
+   python hotwheels-monitor/test_whatsapp.py    # Test WhatsApp
    ```
 
 2. **Test all channels:**
    ```bash
-   python monitor.py --test
+   python hotwheels-monitor/monitor.py --test
    ```
 
 3. **Full testing guide:** See [TESTING_GUIDE.md](TESTING_GUIDE.md) for detailed instructions.
@@ -299,8 +307,8 @@ The committed `config.yaml` is empty. Copy the non-production template, add a
 real FirstCry product-detail URL, then validate every row before starting:
 
 ```bash
-cp config.example.yaml config.yaml
-python ../scripts/check_config.py config.yaml
+cp hotwheels-monitor/config.example.yaml hotwheels-monitor/config.yaml
+python scripts/check_config.py hotwheels-monitor/config.yaml
 ```
 
 The template product is commented out intentionally. A valid active entry has

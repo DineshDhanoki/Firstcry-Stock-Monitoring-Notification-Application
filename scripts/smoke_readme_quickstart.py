@@ -23,21 +23,23 @@ BASH_BLOCKS = "\n".join(re.findall(r"```bash\n(.*?)\n```", QUICKSTART, re.DOTALL
 POWERSHELL_BLOCKS = "\n".join(re.findall(r"```powershell\n(.*?)\n```", QUICKSTART, re.DOTALL))
 DOCUMENTED_COMMANDS = (
     f"git clone https://github.com/DineshDhanoki/{REPO_NAME}.git",
-    f"cd {REPO_NAME}/hotwheels-monitor",
-    "python3 -m venv .venv",
+    f"cd {REPO_NAME}",
+    "python3.11 -m venv .venv",
     "source .venv/bin/activate",
-    "python -m pip install --require-hashes -r requirements.txt",
-    "cp env.example .env",
-    "cp config.example.yaml config.yaml",
-    "python ../scripts/check_config.py config.yaml",
-    "python monitor.py --test",
-    "python monitor.py --ci",
-    "python monitor.py",
+    "python -m pip install --require-hashes -r requirements.lock",
+    "cp hotwheels-monitor/env.example hotwheels-monitor/.env",
+    "cp hotwheels-monitor/config.example.yaml hotwheels-monitor/config.yaml",
+    "python scripts/check_config.py hotwheels-monitor/config.yaml",
+    "python hotwheels-monitor/monitor.py --test",
+    "python hotwheels-monitor/monitor.py --ci",
+    "python hotwheels-monitor/monitor.py",
 )
 WINDOWS_COMMANDS = (
-    "py -m venv .venv",
+    "py -3.11 -m venv .venv",
     r".venv\Scripts\Activate.ps1",
-    "Copy-Item env.example .env",
+    r"Copy-Item hotwheels-monitor\env.example hotwheels-monitor\.env",
+    r"Copy-Item hotwheels-monitor\config.example.yaml hotwheels-monitor\config.yaml",
+    "python scripts/check_config.py hotwheels-monitor/config.yaml",
 )
 
 
@@ -52,6 +54,8 @@ def run(*args, cwd, env=None):
 
 
 def main():
+    if sys.version_info[:2] not in ((3, 11), (3, 12), (3, 13)):
+        raise RuntimeError("Quickstart smoke check needs a documented Python version")
     bash_lines = BASH_BLOCKS.splitlines()
     previous = -1
     for command in DOCUMENTED_COMMANDS:
@@ -69,15 +73,15 @@ def main():
         clone = Path(temporary) / REPO_NAME
         run("git", "clone", "--quiet", "--local", str(ROOT), str(clone), cwd=temporary)
         app = clone / "hotwheels-monitor"
-        run(sys.executable, "-m", "venv", ".venv", cwd=app)
-        python = app / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        run(str(python), "-m", "pip", "install", "--require-hashes", "-r", "requirements.txt", cwd=app)
+        run(sys.executable, "-m", "venv", ".venv", cwd=clone)
+        python = clone / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        run(str(python), "-m", "pip", "install", "--require-hashes", "-r", "requirements.lock", cwd=clone)
         shutil.copyfile(app / "env.example", app / ".env")
         shutil.copyfile(app / "config.example.yaml", app / "config.yaml")
-        run(str(python), "../scripts/check_config.py", "config.yaml", cwd=app)
+        run(str(python), "scripts/check_config.py", "hotwheels-monitor/config.yaml", cwd=clone)
         # Reproduce Windows' legacy console encoding on every CI platform.
         run(
-            str(python), "../scripts/check_config.py", "config.yaml", cwd=app,
+            str(python), "scripts/check_config.py", "hotwheels-monitor/config.yaml", cwd=clone,
             env={**os.environ, "PYTHONIOENCODING": "cp1252"},
         )
 
@@ -92,7 +96,7 @@ def main():
             if key in os.environ:
                 safe_env[key] = os.environ[key]
         monitor = subprocess.run(
-            [str(python), "monitor.py", "--ci"], cwd=app, env=safe_env,
+            [str(python), "hotwheels-monitor/monitor.py", "--ci"], cwd=clone, env=safe_env,
             text=True, capture_output=True, check=False,
         )
         output = monitor.stdout + monitor.stderr

@@ -33,7 +33,7 @@ yaml_stub.safe_dump = getattr(yaml_stub, "safe_dump", lambda *_args, **_kwargs: 
 sys.modules.setdefault("yaml", yaml_stub)
 
 dotenv_stub = sys.modules.get("dotenv") or types.ModuleType("dotenv")
-dotenv_stub.load_dotenv = getattr(dotenv_stub, "load_dotenv", lambda: None)
+dotenv_stub.load_dotenv = getattr(dotenv_stub, "load_dotenv", lambda **_kwargs: None)
 sys.modules.setdefault("dotenv", dotenv_stub)
 
 monitor = load_module("monitor_delivery_under_test", APP / "monitor.py")

@@ -17,6 +17,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from dotenv import load_dotenv
@@ -44,14 +45,15 @@ from watchlist_store import (
 )
 
 # Load environment variables
-load_dotenv()
+APP_DIRECTORY = Path(__file__).resolve().parent
+load_dotenv(dotenv_path=APP_DIRECTORY / ".env")
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Configuration
-CONFIG_FILE = "config.yaml"
-STATE_FILE = "state.json"
+CONFIG_FILE = str(APP_DIRECTORY / "config.yaml")
+STATE_FILE = str(APP_DIRECTORY / "state.json")
 DEFAULT_RATE_LIMIT = 30
 DEFAULT_WATCHLIST_LIMIT = 50
 DEFAULT_SCRAPE_WORKERS = 2
