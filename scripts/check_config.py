@@ -18,6 +18,12 @@ from config_validation import (  # noqa: E402
 )
 
 
+def terminal_text(message, stream):
+    """Keep CLI diagnostics printable with Windows legacy console encodings."""
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    return str(message).encode(encoding, errors="backslashreplace").decode(encoding)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Validate all watchlist rows without making network requests."
@@ -48,14 +54,14 @@ def main(argv=None):
             save_config_file(config, args.path)
             migrated = False
     except ConfigValidationError as error:
-        print(f"❌ {error}", file=sys.stderr)
+        print(terminal_text(f"ERROR: {error}", sys.stderr), file=sys.stderr)
         return 1
     if migrated:
         print(
-            "⚠️ Configuration uses the legacy unversioned schema; "
+            "WARNING: Configuration uses the legacy unversioned schema; "
             "run again with --migrate to upgrade it atomically."
         )
-    print(f"✅ Configuration is valid: {args.path}")
+    print(terminal_text(f"OK: Configuration is valid: {args.path}", sys.stdout))
     return 0
 
 

@@ -1,10 +1,10 @@
 # 🧪 HotWheels Monitor - Testing Guide
 
-This guide will help you test all notification channels locally before deploying to GitHub Actions.
+This guide helps you test notification channels locally before deploying to GitHub Actions. Run every command below from the repository root; the app stores its local configuration and state in hotwheels-monitor/.
 
 ## 📋 Prerequisites
 
-1. **Python 3.11+** installed
+1. **Python 3.11, 3.12, or 3.13** installed
 2. **Git** installed
 3. **GitHub account** (for repository setup)
 
@@ -13,17 +13,17 @@ This guide will help you test all notification channels locally before deploying
 ### 1. Install Dependencies
 
 ```bash
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
 ```
 
 ### 2. Configure Environment Variables
 
 1. Copy the example environment file:
    ```bash
-   cp env.example .env
+   cp hotwheels-monitor/env.example hotwheels-monitor/.env
    ```
 
-2. Edit `.env` file with your actual credentials (see configuration sections below)
+2. Edit `hotwheels-monitor/.env` with your actual credentials (see configuration sections below)
 
 ### 3. Test Individual Notification Channels
 
@@ -48,7 +48,7 @@ pip install -r requirements.txt
 
 4. **Test Telegram:**
    ```bash
-   python test_telegram.py
+   python hotwheels-monitor/test_telegram.py
    ```
 
 #### B. Test Email Notifications
@@ -101,7 +101,7 @@ pip install -r requirements.txt
 Run the test mode to verify all configured channels:
 
 ```bash
-python monitor.py --test
+python hotwheels-monitor/monitor.py --test
 ```
 
 This will:
@@ -113,7 +113,7 @@ This will:
 
 1. **Add a test product:**
    ```bash
-   python monitor.py
+   python hotwheels-monitor/monitor.py
    ```
    - Choose option 1 (Add product)
    - Add any HotWheels product URL and pincode
@@ -181,21 +181,21 @@ This will:
    - Check for typos in variable names
    - Restart your terminal/IDE after creating `.env`
 
-### Debug Mode
+### Inspect test output
 
-To see detailed logs, run:
+Run test mode and inspect its channel results:
 ```bash
-python -c "import logging; logging.basicConfig(level=logging.DEBUG); exec(open('monitor.py').read())" --test
+python hotwheels-monitor/monitor.py --test
 ```
 
 ## ✅ Verification Checklist
 
-- [ ] Dependencies installed (`pip install -r requirements.txt`)
+- [ ] Dependencies installed (`python -m pip install --require-hashes -r requirements.lock`)
 - [ ] `.env` file created with correct credentials
-- [ ] Telegram test successful (`python test_telegram.py`)
+- [ ] Telegram test successful (`python hotwheels-monitor/test_telegram.py`)
 - [ ] Email test successful (check your inbox)
 - [ ] WhatsApp test successful (check your WhatsApp)
-- [ ] All channels test successful (`python monitor.py --test`)
+- [ ] All channels test successful (`python hotwheels-monitor/monitor.py --test`)
 - [ ] GitHub repository created and configured
 - [ ] GitHub Secrets added
 - [ ] Code pushed to GitHub
@@ -205,7 +205,7 @@ python -c "import logging; logging.basicConfig(level=logging.DEBUG); exec(open('
 
 Once testing is complete:
 1. Add your actual HotWheels products to monitor
-2. The system will run automatically every 15 minutes via GitHub Actions
+2. After a successful manual run, enable the optional 15-minute GitHub Actions schedule as described in the root README
 3. You'll receive notifications when products come back in stock
 4. Use GitHub Issues to manage your product list remotely
 

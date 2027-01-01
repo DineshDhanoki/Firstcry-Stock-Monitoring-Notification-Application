@@ -211,6 +211,10 @@ numeric Telegram user ID and rejects other users and group chats.
 
 ## 🚀 Five-minute local setup
 
+Use the repository root as the working directory for local, bot, test, and
+GitHub Actions commands. The application resolves its private `.env`, config,
+and state files from `hotwheels-monitor/` even if launched elsewhere.
+
 ### Requirements
 
 - Python 3.11, 3.12, or 3.13
@@ -222,50 +226,59 @@ numeric Telegram user ID and rejects other users and group chats.
 
 ```bash
 git clone https://github.com/DineshDhanoki/Firstcry-Stock-Monitoring-Notification-Application.git
-cd Firstcry-Stock-Monitoring-Notification-Application/hotwheels-monitor
+cd Firstcry-Stock-Monitoring-Notification-Application
 ```
 
 ### 2. Create an isolated Python environment
 
+The commands below select Python 3.11. If you installed 3.12 or 3.13 instead,
+use that version number in the environment-creation command.
+
 On macOS or Linux:
 
 ```bash
-python3 -m venv .venv
+python3.11 -m venv .venv
 source .venv/bin/activate
 ```
 
 On Windows PowerShell:
 
 ```powershell
-py -m venv .venv
+py -3.11 -m venv .venv
 .venv\Scripts\Activate.ps1
 ```
 
 ### 3. Install the declared packages
 
 ```bash
-python -m pip install --require-hashes -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
 ```
 
 This installs the exact, hash-verified versions recorded in the repository's
 runtime lock. Python 3.14 is not yet supported; CI tests every supported minor
 version so the documented range is an enforced promise rather than a guess.
 
+CI also runs this setup in an isolated local clone on Linux and Windows using
+Python 3.11. The quickstart smoke check installs from this command, validates
+the example configuration, and confirms that `python hotwheels-monitor/monitor.py --ci` reports
+an explicit health failure for the intentionally empty watchlist. It does not send a test
+notification or make a live retailer request.
+
 ### 4. Create your private environment file
 
 On macOS or Linux:
 
 ```bash
-cp env.example .env
+cp hotwheels-monitor/env.example hotwheels-monitor/.env
 ```
 
 On Windows PowerShell:
 
 ```powershell
-Copy-Item env.example .env
+Copy-Item hotwheels-monitor\env.example hotwheels-monitor\.env
 ```
 
-Open `.env` and replace only the placeholders for the channels you want to
+Open `hotwheels-monitor/.env` and replace only the placeholders for the channels you want to
 use. Never commit this file. The repository ignores real `.env` files.
 
 ### 5. Add real products to `config.yaml`
@@ -275,8 +288,15 @@ monitors fake products. Copy the non-production template and replace its
 commented placeholders with real values:
 
 ```bash
-cp config.example.yaml config.yaml
-python ../scripts/check_config.py config.yaml
+cp hotwheels-monitor/config.example.yaml hotwheels-monitor/config.yaml
+python scripts/check_config.py hotwheels-monitor/config.yaml
+```
+
+On Windows PowerShell:
+
+```powershell
+Copy-Item hotwheels-monitor\config.example.yaml hotwheels-monitor\config.yaml
+python scripts/check_config.py hotwheels-monitor/config.yaml
 ```
 
 The checker reports every invalid row together and performs no network
@@ -286,19 +306,19 @@ accepted fields.
 ### 6. Test notifications
 
 ```bash
-python monitor.py --test
+python hotwheels-monitor/monitor.py --test
 ```
 
 ### 7. Run one monitoring pass
 
 ```bash
-python monitor.py --ci
+python hotwheels-monitor/monitor.py --ci
 ```
 
 For the interactive terminal menu:
 
 ```bash
-python monitor.py
+python hotwheels-monitor/monitor.py
 ```
 
 ---
@@ -418,10 +438,10 @@ TELEGRAM_CATALOG_TIMEOUT_SECONDS=45
 TELEGRAM_DETAILS_TIMEOUT_SECONDS=20
 ```
 
-Then start the bot from `hotwheels-monitor/`:
+Then start the bot from the repository root:
 
 ```bash
-python telegram_bot.py
+python hotwheels-monitor/telegram_bot.py
 ```
 
 Open a private chat with the bot you created through BotFather and send

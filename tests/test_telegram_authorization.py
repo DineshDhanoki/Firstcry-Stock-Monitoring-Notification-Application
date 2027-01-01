@@ -60,7 +60,7 @@ telegram_ext_stub.ContextTypes = getattr(
 sys.modules.setdefault("telegram.ext", telegram_ext_stub)
 
 dotenv_stub = sys.modules.get("dotenv") or types.ModuleType("dotenv")
-dotenv_stub.load_dotenv = getattr(dotenv_stub, "load_dotenv", lambda: None)
+dotenv_stub.load_dotenv = getattr(dotenv_stub, "load_dotenv", lambda **_kwargs: None)
 sys.modules.setdefault("dotenv", dotenv_stub)
 
 try:

@@ -2,7 +2,7 @@
 #
 # 1. Copy it to config.yaml.
 # 2. Replace every placeholder with a real FirstCry product before uncommenting.
-# 3. Run: python ../scripts/check_config.py config.yaml
+# 3. From the repository root, run: python scripts/check_config.py hotwheels-monitor/config.yaml
 
 schema_version: 1
 products: []
